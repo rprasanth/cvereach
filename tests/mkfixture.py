@@ -16,7 +16,8 @@ def git(repo, *args, author="Alice <alice@example.org>", env_extra=None, out=Fal
     if args[0] == "commit":
         T[0] += 3600 * 30
     env = dict(os.environ, GIT_AUTHOR_DATE=f"@{T[0]} +0000", GIT_COMMITTER_DATE=f"@{T[0]} +0000",
-               GIT_COMMITTER_NAME="Committer", GIT_COMMITTER_EMAIL="c@example.org")
+               GIT_COMMITTER_NAME="Committer", GIT_COMMITTER_EMAIL="c@example.org",
+               GIT_AUTHOR_NAME="Committer", GIT_AUTHOR_EMAIL="c@example.org")
     if env_extra:
         env.update(env_extra)
     cmd = ["git", "-C", repo] + list(args)

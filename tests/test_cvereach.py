@@ -237,24 +237,30 @@ class Formats(unittest.TestCase):
         self.assertEqual(rep["package"][0]["issue"][1]["status"], "Unpatched")  # input untouched
 
 
+def run(cmd, **kw):
+    """Run a helper script; on failure, show what it printed."""
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode:
+        raise RuntimeError(f"{os.path.basename(cmd[1])} failed:\n{r.stdout}\n{r.stderr}")
+    return r
+
+
 class EndToEnd(unittest.TestCase):
     """Scan the fake build and check every verdict."""
 
     @classmethod
     def setUpClass(cls):
         cls.root = tempfile.mkdtemp()
-        subprocess.run([sys.executable, os.path.join(HERE, "mkfixture.py"), cls.root],
-                       check=True, capture_output=True)
+        run([sys.executable, os.path.join(HERE, "mkfixture.py"), cls.root])
         t = cls.root
         out = os.path.join(t, "out")
-        subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "cvereach.py"),
-                        "scan", "--tmpdir", f"{t}/tmp", "--out", out,
-                        "--report", f"{t}/tmp/deploy/images/machine/"
-                        "test-image-machine.rootfs-1.sbom-cve-check.yocto.json",
-                        "--repo", f"libfoo={t}/up/libfoo", "--include-kernel",
-                        "--kernel-build", f"{t}/kbuild", "--kernel-backports",
-                        "--repo", f"linux={t}/kfull", "--repos-dir", f"{t}/repos"],
-                       check=True, capture_output=True, cwd=t)
+        run([sys.executable, os.path.join(os.path.dirname(HERE), "cvereach.py"),
+             "scan", "--tmpdir", f"{t}/tmp", "--out", out,
+             "--report", f"{t}/tmp/deploy/images/machine/"
+             "test-image-machine.rootfs-1.sbom-cve-check.yocto.json",
+             "--repo", f"libfoo={t}/up/libfoo", "--include-kernel",
+             "--kernel-build", f"{t}/kbuild", "--kernel-backports",
+             "--repo", f"linux={t}/kfull", "--repos-dir", f"{t}/repos"], cwd=t)
         with open(os.path.join(out, "results.json")) as f:
             cls.v = {r["cve"]: r for r in json.load(f)}
         cls.out = out
