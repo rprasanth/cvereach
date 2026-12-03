@@ -1,5 +1,7 @@
 # cvereach
 
+Version 0.3
+
 Does a CVE reach your build?
 
 Most CVE scanners match package names and versions, so every CVE for, say,
@@ -10,21 +12,25 @@ lists those files, which in practice means only Linux kernel CVEs.
 
 cvereach finds the files from the fix itself:
 
-1. find the upstream fix commit(s) of the CVE: from the CVE record
-   references, from commit messages that name the CVE, plus the other
-   patches of the same series
-2. list the source files those commits change
+1. find the upstream fix commit(s) of the CVE: commits the CVE record links
+   to, the commits of a pull request or merge request it links to, commits
+   that name an issue it links to or the CVE itself, and the `Fix-Commit:`
+   lines of an advisory file (glibc)
+2. list the source files those commits change; if no fix is found, use the
+   files the record points at (`/blob/` links)
 3. compare them with the files your build compiled (Yocto debug sources,
    kbuild `.o.cmd` files, DWARF, or a plain list)
-4. optionally check whether the fix is already applied to your source tree
+4. with the image manifest, check that the binary or script holding that
+   code is installed in the image
+5. optionally check whether the fix is already applied to your source tree
 
 Each CVE gets a verdict with evidence:
 
 | Verdict        | Meaning                                                    |
 |----------------|------------------------------------------------------------|
 | `FIXED`        | the fix is already in your source (backport or newer)      |
-| `NOT_AFFECTED` | none of the changed files is compiled in your build        |
-| `AFFECTED`     | a changed file is compiled and the fix is missing          |
+| `NOT_AFFECTED` | the changed files are not compiled, or not in the image    |
+| `AFFECTED`     | a changed file is compiled and shipped, the fix is missing |
 | `REVIEW`       | no usable fix commit found, or the data is not conclusive  |
 
 Outputs: a text table, an OpenVEX document (can be fed to sbom-cve-check as
@@ -50,13 +56,28 @@ upstream repository once (blobless) and checks each CVE. CVE records are read
 from the databases sbom-cve-check already downloaded
 (`tmp/deploy/sbom-cve-check/databases/{cvelist,nvd-fkie}`).
 
+It also reads the image `.manifest` next to the report (or `--manifest`) and
+the recipe's pkgdata, to see what reaches the device:
+
+- a recipe with no package in the image: all its CVEs are `NOT_AFFECTED`
+  (OpenVEX `component_not_present`). Recipes that deploy images (U-Boot,
+  kernel, firmware) count as shipped.
+- a C file compiled only into a binary whose package is not installed, or a
+  Python/shell script whose package is not installed: `NOT_AFFECTED`
+- a header that debug info does not list: `NOT_AFFECTED` if no compiled file
+  includes it in your source tree
+
 Outputs in `cvereach-out/`: `summary.txt` (one line per recipe),
 `results.json` (every CVE with its evidence), `openvex.json` (all statements),
 `cve-status/<recipe>.inc` (CVE_STATUS lines for NOT_AFFECTED and FIXED).
+Verdicts that depend on what one image installs go only to `openvex.json`,
+not to `CVE_STATUS`, because a recipe is shared by all your images.
 
 Kernel recipes use the files the kernel CNA lists in each CVE record and the
 kbuild `.o.cmd` files of the kernel build, so no debug info and no kernel
-repository are needed. This works for vendor kernels (linux-fslc, linux-imx,
+repository are needed. If a fix commit the record links to is in the git
+history of your kernel source (the build directory's `source` link, or
+`--kernel-source`), the CVE is `FIXED`. This works for vendor kernels (linux-fslc, linux-imx,
 ...) too. `--compare` also runs the fix-commit method on the same kernel
 CVEs and counts how often the two agree: the kernel is the benchmark for the
 fix-commit method used for all other recipes.
@@ -91,9 +112,10 @@ options:
 ## Example: U-Boot TCP CVEs
 
 `CVE-2026-29007` and `CVE-2026-29008` are in U-Boot's `net/tcp.c`. The CVE
-records point to the v2026.04 release commit, which changes no code. The real
-fixes are `a0e2935a4bde` (names both CVEs) and `cf248526dbd1` (same series,
-names no CVE). cvereach finds both.
+records point to the v2026.04 release commit, which changes no code (ignored).
+The fix is `a0e2935a4bde`, which names both CVEs. `cf248526dbd1`, the next
+patch of the same series, names no CVE: cvereach lists it as "related,
+check" and leaves the decision to you (here it is needed too).
 
 | Build                              | Result                                   |
 |------------------------------------|------------------------------------------|
@@ -104,12 +126,35 @@ names no CVE). cvereach finds both.
 
 ## Limits
 
-- Fix discovery is heuristic: a fix that names no CVE and is not in the
-  series of one that does is missed (REVIEW), and a series can include
-  patches not needed for the CVE (conservative: more to backport).
-- A missing header is only proof with kbuild dependency files; from debug
-  info, a fix that touches only headers ends as REVIEW.
+- Fix discovery is heuristic: a fix that names no CVE, no issue and no pull
+  request the record links to is missed (REVIEW). Other patches of the same
+  series are listed as "related, check", not as fixes.
+- If a fix changes headers and C files, and only the headers are used, the
+  verdict is REVIEW ("likely not affected"): the header change may matter.
+- Debug info does not list scripts, so Python, shell and Perl fixes are
+  judged by whether the package that installs the file is in the image.
 - "Not compiled" is about code presence. A compiled file can still be safe
   (code path not reachable); that needs a human.
 - Backport detection reverse-applies the upstream patch without fuzz; a
   backport with different context is reported as not applied.
+
+## Changes
+
+0.3
+- Image check: reads the image manifest and pkgdata; CVEs of recipes,
+  binaries and scripts that are not in the image are `NOT_AFFECTED`
+  (OpenVEX `component_not_present`)
+- Fix discovery: GitHub pull requests, GitLab merge requests and issues
+  linked from the record; glibc advisory `Fix-Commit:` lines; `/blob/`
+  links as the affected files when there is no fix
+- Patches of the same series are "related, check", no longer fixes; commits
+  that change no code are counted, not listed
+- Scripts (Python, shell, Perl, ...) are judged, not ignored
+- Headers missing from debug info: checked against the includes of the
+  compiled files
+- Release tarball layouts: upstream paths are mapped to your source tree
+  (for example SQLite's amalgamation)
+- Kernel: `FIXED` when the fix commit is in your kernel's git history
+- Backports of one fix to several branches count as one fix
+- Fixed: OpenSSL source tree not found; crash on commits without an author
+  e-mail; CVE-2026-1234 also matching CVE-2026-12345

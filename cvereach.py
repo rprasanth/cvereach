@@ -4,13 +4,16 @@
 cvereach - does a CVE reach your build?
 
 For each CVE it finds the upstream fix commit(s), lists the source files the
-fix changes, and checks them against the files your build really compiled.
+fix changes, and checks them against the files your build really compiled
+and, with an image manifest, the packages your image really installs.
 It also checks whether the fix is already applied to your source tree.
 
 Verdicts:
   FIXED         the fix is already in your source (backport or newer version)
-  NOT_AFFECTED  none of the files the fix changes are compiled in your build
-  AFFECTED      at least one changed file is compiled, and the fix is missing
+  NOT_AFFECTED  the files the fix changes are not compiled, or not shipped
+                in the image
+  AFFECTED      at least one changed file is compiled and shipped, and the
+                fix is missing
   REVIEW        no usable fix commit found, or the data is not conclusive
 
 Outputs: a table, an OpenVEX document (for sbom-cve-check and others) and
@@ -19,6 +22,7 @@ Yocto CVE_STATUS lines, each verdict with its evidence.
 
 import argparse
 import datetime as dt
+import glob
 import json
 import os
 import re
@@ -27,46 +31,81 @@ import sys
 import tempfile
 import urllib.request
 
+VERSION = "0.3"
+
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
 HEADER_EXT = (".h", ".hh", ".hpp")
-SKIP_DIR = re.compile(r"(^|/)(tests?|testing|testdata|doc|docs|Documentation|"
-                      r"examples?|selftests?)/")
+# interpreted code: not in debug info, shipped as files
+SCRIPT_EXT = (".py", ".pl", ".pm", ".sh", ".lua", ".rb", ".tcl", ".js", ".php")
+SKIP_DIR = re.compile(r"(^|/)(tests?|testing|testdata|doc|docs|Doc|Documentation|"
+                      r"examples?|selftests?|NEWS\.d)/")
 SHA_IN_URL = [
     re.compile(r"/commits?/([0-9a-f]{7,40})\b"),
     re.compile(r"[?&;]id=([0-9a-f]{7,40})\b"),
     re.compile(r"[?&;]h=([0-9a-f]{7,40})\b"),
     re.compile(r"git\.kernel\.org/stable/c/([0-9a-f]{12,40})\b"),
 ]
+# pull requests, merge requests and issues on GitHub / GitLab
+TICKET_URL = re.compile(r"https?://(?:github\.com|gitlab\.[^/]+)/(.+?)/(?:-/)?"
+                        r"(pull|merge_requests|issues)/(\d+)")
+# a file at a given version: the record points at the vulnerable code
+BLOB_URL = re.compile(r"https?://(?:github\.com|gitlab\.[^/]+)/(.+?)/(?:-/)?"
+                      r"blob/[^/]+/([^#?]+)")
+ADVISORY = re.compile(r"(^|/)advisories/[^/]+$")
 CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+MAX_TICKET_COMMITS = 15
 
 
 def run(cmd, cwd=None, check=True):
-    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                       errors="replace")
     if check and r.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}: {r.stderr.strip()}")
     return r
+
+
+def short_list(items, n=3):
+    items = list(items)
+    return ", ".join(items[:n]) + (f" (+{len(items) - n} more)" if len(items) > n else "")
+
+
+def is_code(path):
+    return path.endswith(CODE_EXT) and not SKIP_DIR.search(path)
+
+
+def is_script(path):
+    return path.endswith(SCRIPT_EXT) and not SKIP_DIR.search(path)
+
+
+def is_relevant(path):
+    """Source a build can ship; a generated file 'x.c.in' counts as 'x.c'."""
+    p = path[:-3] if path.endswith(".in") else path
+    return is_code(p) or is_script(p)
 
 
 # ---------------------------------------------------------------- compiled set
 
 class Compiled:
     """Set of compiled files. 'complete_headers' says whether a missing
-    header really means it is not used (true for kbuild dependency files)."""
+    header really means it is not used (true for kbuild dependency files).
+    'bins' maps a compiled file to the binaries it went into, when known."""
 
-    def __init__(self, files, origin, complete_headers):
+    def __init__(self, files, origin, complete_headers, bins=None):
         self.files = set(f for f in files if f and not f.endswith("/"))
         self.origin = origin
         self.complete_headers = complete_headers
+        self.bins = bins or {}
         self.by_name = {}
         for f in self.files:
             self.by_name.setdefault(os.path.basename(f), []).append(f)
 
+    def matches(self, path):
+        return [f for f in self.by_name.get(os.path.basename(path), [])
+                if f == path or f.endswith("/" + path)]
+
     def has(self, path):
-        for f in self.by_name.get(os.path.basename(path), []):
-            if f == path or f.endswith("/" + path):
-                return True
-        return False
+        return bool(self.matches(path))
 
 
 def fail(strict, msg):
@@ -77,11 +116,12 @@ def fail(strict, msg):
 
 def compiled_from_yocto(workdir, strict=True):
     """Yocto writes the sources found in the debug info of every packaged
-    binary to ${WORKDIR}/pkgdata/debugsources/${PN}-debugsources.json.zstd."""
+    binary to ${WORKDIR}/pkgdata/debugsources/${PN}-debugsources.json.zstd,
+    as {binary: [sources]}."""
     d = os.path.join(workdir, "pkgdata", "debugsources")
     if not os.path.isdir(d):
         return fail(strict, f"{d} not found (was do_package run?)")
-    files = set()
+    bins = {}
     for name in os.listdir(d):
         p = os.path.join(d, name)
         if name.endswith(".json.zstd"):
@@ -91,11 +131,12 @@ def compiled_from_yocto(workdir, strict=True):
                 data = f.read()
         else:
             continue
-        for srcs in json.loads(data).values():
-            files.update(srcs)
-    if not files:
+        for binary, srcs in json.loads(data).items():
+            for s in srcs:
+                bins.setdefault(s, set()).add("/" + binary.lstrip("/"))
+    if not bins:
         return fail(strict, f"no debug sources in {d} (debug info disabled?)")
-    return Compiled(files, f"yocto debugsources in {d}", False)
+    return Compiled(bins, f"yocto debugsources in {d}", False, bins)
 
 
 def compiled_from_kbuild(builddir, strict=True):
@@ -150,6 +191,148 @@ def compiled_from_list(path):
     return Compiled(files, f"list {path}", False)
 
 
+# ---------------------------------------------------------------- source tree
+
+class Source:
+    """Your patched source tree. Maps upstream git paths to it (release
+    tarballs can lay files out differently) and finds the headers that
+    compiled files include."""
+
+    INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
+
+    def __init__(self, root):
+        self.root = root
+        self.rel, self.by_name = set(), {}
+        for dirpath, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in (".git", ".pc")]
+            for n in names:
+                r = os.path.relpath(os.path.join(dirpath, n), root)
+                self.rel.add(r)
+                self.by_name.setdefault(n, []).append(r)
+        self._reach = None
+
+    def map(self, path):
+        if path in self.rel:
+            return path
+        c = self.by_name.get(os.path.basename(path), [])
+        return c[0] if len(c) == 1 else None
+
+    def reachable(self, compiled):
+        """Files included, directly or not, by the compiled files. Includes
+        are matched by file name, so this errs on the side of 'included'."""
+        if self._reach is None:
+            todo = []
+            for f in compiled.files:
+                parts = f.split("/")
+                for i in range(len(parts)):
+                    s = "/".join(parts[i:])
+                    if s in self.rel:
+                        todo.append(s)
+                        break
+            seen = set(todo)
+            while todo:
+                try:
+                    with open(os.path.join(self.root, todo.pop()), errors="replace") as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                for inc in self.INCLUDE.findall(text):
+                    for h in self.by_name.get(os.path.basename(inc), []):
+                        if h not in seen:
+                            seen.add(h)
+                            todo.append(h)
+            self._reach = seen
+        return self._reach
+
+
+# ---------------------------------------------------------------- image
+
+def read_manifest(path):
+    """Installed package names from an image .manifest (name arch version)."""
+    with open(path) as f:
+        return set(l.split()[0] for l in f if l.split())
+
+
+def read_pkgdata(path, pkg):
+    """(name in the image, [files]) from a pkgdata runtime file."""
+    name, files = pkg, []
+    key = re.compile(r"^(PKG|FILES_INFO)[:_]" + re.escape(pkg) + r":\s?(.*)$")
+    with open(path, errors="replace") as f:
+        for line in f:
+            m = key.match(line.rstrip("\n"))
+            if not m:
+                continue
+            if m.group(1) == "PKG" and m.group(2).strip():
+                name = m.group(2).strip()
+            elif m.group(1) == "FILES_INFO":
+                try:
+                    files = list(json.loads(m.group(2)))
+                except ValueError:
+                    pass
+    return name, files
+
+
+def recipe_packages(wd, tmpdir, pn):
+    """{package: (name in the image, [files])} of one recipe."""
+    pkgs = {}
+    rt = os.path.join(wd, "pkgdata", "runtime") if wd else None
+    if rt and os.path.isdir(rt):
+        for n in os.listdir(rt):
+            if not n.endswith(".packaged"):
+                pkgs[n] = read_pkgdata(os.path.join(rt, n), n)
+    if pkgs or not tmpdir:
+        return pkgs
+    for pf in glob.glob(os.path.join(tmpdir, "pkgdata", "*", pn)):
+        with open(pf, errors="replace") as f:
+            names = [l.split(":", 1)[1].split() for l in f if l.startswith("PACKAGES:")]
+        for p in (names[0] if names else []):
+            rf = os.path.join(os.path.dirname(pf), "runtime", p)
+            if os.path.exists(rf):
+                pkgs[p] = read_pkgdata(rf, p)
+        if pkgs:
+            break
+    return pkgs
+
+
+class Ship:
+    """What one recipe ships in the image: its packages, which of them the
+    image installs, and whether the recipe deploys images (boot loader,
+    kernel, firmware), which reach the device without a package."""
+
+    def __init__(self, pkgs, installed, deployed, origin):
+        self.pkgs, self.installed = pkgs, installed
+        self.deployed, self.origin = deployed, origin
+        self.file_pkg, self.by_name = {}, {}
+        for p, (_name, files) in pkgs.items():
+            for f in files:
+                self.file_pkg[f] = p
+                self.by_name.setdefault(os.path.basename(f), []).append(f)
+
+    def in_image(self, pkg):
+        return self.pkgs[pkg][0] in self.installed
+
+    def any_in_image(self):
+        return self.deployed or any(self.in_image(p) for p in self.pkgs)
+
+    def binary(self, path):
+        """(package, in image) of an installed binary, or None if unknown."""
+        p = self.file_pkg.get(path)
+        return (self.pkgs[p][0], self.deployed or self.in_image(p)) if p else None
+
+    def installed_as(self, src):
+        """[(installed path, package, in image)] for a source file: the
+        longest tail of its path that some package installs."""
+        parts = src.split("/")
+        for i in range(len(parts)):
+            tail = "/".join(parts[i:])
+            hits = [f for f in self.by_name.get(parts[-1], [])
+                    if f == "/" + tail or f.endswith("/" + tail)]
+            if hits:
+                return [(f, self.pkgs[self.file_pkg[f]][0],
+                         self.deployed or self.in_image(self.file_pkg[f])) for f in hits]
+        return []
+
+
 # ---------------------------------------------------------------- fix commits
 
 def cve_records(cve, dbs):
@@ -191,7 +374,7 @@ def record_urls(obj):
     elif isinstance(obj, list):
         for v in obj:
             out += record_urls(v)
-    return out
+    return list(dict.fromkeys(out))
 
 
 def record_program_files(recs):
@@ -201,6 +384,36 @@ def record_program_files(recs):
         for aff in rec.get("containers", {}).get("cna", {}).get("affected", []):
             files.update(aff.get("programFiles") or [])
     return sorted(files)
+
+
+def repo_slug(url):
+    """'owner/name' of a repository URL, lower case."""
+    parts = re.sub(r"\.git$", "", (url or "").rstrip("/")).split("/")
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else ""
+
+
+def same_repo(path, repo_url):
+    return not repo_url or repo_slug(path) == repo_slug(repo_url)
+
+
+def record_tickets(urls, repo_url):
+    """(kind, number) of the pull requests and issues of this repository."""
+    out = []
+    for u in urls:
+        m = TICKET_URL.match(u)
+        if m and same_repo(m.group(1), repo_url) and (m.group(2), m.group(3)) not in out:
+            out.append((m.group(2), m.group(3)))
+    return out
+
+
+def record_blob_files(urls, repo_url):
+    """Files of this repository the record points at (the vulnerable code)."""
+    out = []
+    for u in urls:
+        m = BLOB_URL.match(u)
+        if m and same_repo(m.group(1), repo_url) and m.group(2) not in out:
+            out.append(m.group(2))
+    return out
 
 
 def commit_exists(repo, sha):
@@ -216,13 +429,46 @@ def search_refs(repo):
     return ["--remotes"] if r.stdout.strip() else ["HEAD"]
 
 
+def git_grep_log(repo, refs, pattern, merges=False):
+    r = run(["git", "-C", repo, "log"] + refs +
+            ["--merges" if merges else "--no-merges", "--format=%H", "-E", "-i",
+             "--grep", pattern], check=False)
+    return r.stdout.split()
+
+
+def commits_for_ticket(repo, refs, kind, num):
+    """Commits of a GitHub pull request or GitLab merge request, or commits
+    that name an issue."""
+    out = []
+    if kind == "pull":
+        # merge commit: the commits of the PR are between its parents
+        for m in git_grep_log(repo, refs, f"^Merge pull request #{num}( |$)", True)[:1]:
+            out += run(["git", "-C", repo, "rev-list", "--no-merges",
+                        f"{m}^1..{m}^2"], check=False).stdout.split()
+        # squash merge: "subject (#N)" or "(GH-N)"
+        out += git_grep_log(repo, refs, f"\\((#|[Gg][Hh]-){num}\\)")
+    elif kind == "merge_requests":
+        for m in git_grep_log(repo, refs, f"merge request [^ ]*!{num}($|[^0-9])", True)[:1]:
+            out += run(["git", "-C", repo, "rev-list", "--no-merges",
+                        f"{m}^1..{m}^2"], check=False).stdout.split()
+        if not out:  # fast-forward merge: commits may say "!N"
+            out = git_grep_log(repo, refs, f"!{num}($|[^0-9])")
+        return list(dict.fromkeys(out))
+    if not out:
+        out = git_grep_log(repo, refs, f"(^|[^0-9A-Za-z_])(#|[Gg][Hh]-|issues/|"
+                                       f"[Ii]ssue #?|[Bb]ug #?|[Cc]loses:? #?){num}($|[^0-9])")
+    return list(dict.fromkeys(out))
+
+
 def series_siblings(repo, sha, refs):
     """Other patches of the same series: same author, within two days,
-    touching the same files. A CVE fix is often split over a series, and
-    only one patch may name the CVE."""
-    info = run(["git", "-C", repo, "log", "-1", "--format=%ae %at", sha]).stdout.split()
-    email, t = info[0], int(info[1])
-    # only code files: a release commit touching Makefile is no series
+    touching the same code files. A CVE fix is often split over a series,
+    and only one patch may name the CVE."""
+    info = run(["git", "-C", repo, "log", "-1", "--format=%at%x00%ae", sha]).stdout.strip()
+    t, _, email = info.partition("\0")
+    if not email or not t.isdigit():
+        return []
+    t = int(t)
     files = [f for f in touched_files(repo, sha) if is_code(f)]
     if not files:
         return []
@@ -235,47 +481,21 @@ def series_siblings(repo, sha, refs):
              "--format=%H %at", "--"] + files, check=False)
     out = []
     for line in r.stdout.splitlines():
-        s, at = line.split()
-        if s != sha and abs(int(at) - t) <= 2 * 86400:
-            out.append(s)
+        parts = line.split()
+        if len(parts) == 2 and parts[0] != sha and abs(int(parts[1]) - t) <= 2 * 86400:
+            out.append(parts[0])
     return out
 
 
 def patch_id(repo, sha):
     show = run(["git", "-C", repo, "show", "--format=", sha]).stdout
     r = subprocess.run(["git", "-C", repo, "patch-id", "--stable"],
-                       input=show, capture_output=True, text=True)
-    return r.stdout.split()[0] if r.stdout else sha
+                       input=show, capture_output=True, text=True, errors="replace")
+    return r.stdout.split()[0] if r.stdout.split() else sha
 
 
-def find_fixes(cve, repo, overrides, dbs, kernel=False):
-    """Return [(full_sha, where_found)]."""
-    if cve in overrides:
-        out = []
-        for s in overrides[cve]:
-            full = commit_exists(repo, s)
-            if not full:
-                sys.exit(f"error: {s} for {cve} is not in {repo}")
-            out.append((full, "given with --fix"))
-        return out
-    refs = search_refs(repo)
-    found = {}
-    for url in record_urls(cve_records(cve, dbs)):
-        for rx in SHA_IN_URL:
-            for s in rx.findall(url):
-                full = commit_exists(repo, s)
-                if full:
-                    found.setdefault(full, "CVE record reference")
-    if kernel:  # the kernel CNA lists the exact fixes; history is huge
-        return list(found.items())
-    r = run(["git", "-C", repo, "log"] + refs +
-            ["--no-merges", "--format=%H", "-i", "--grep", cve], check=False)
-    for s in r.stdout.split():
-        found.setdefault(s, "commit message names the CVE")
-    for s in list(found):
-        for sib in series_siblings(repo, s, refs):
-            found.setdefault(sib, f"same patch series as {s[:12]}")
-    # the same patch can be on several branches (stable backports)
+def dedupe(repo, found):
+    """The same patch can be on several branches (stable backports)."""
     seen, out = set(), []
     for s, where in found.items():
         pid = patch_id(repo, s)
@@ -285,8 +505,51 @@ def find_fixes(cve, repo, overrides, dbs, kernel=False):
     return out
 
 
-def is_code(path):
-    return path.endswith(CODE_EXT) and not SKIP_DIR.search(path)
+def find_fixes(cve, repo, overrides, recs, kernel=False, repo_url=None):
+    """Return ([(full_sha, where_found)], [(related_sha, why)])."""
+    if cve in overrides:
+        out = []
+        for s in overrides[cve]:
+            full = commit_exists(repo, s)
+            if not full:
+                sys.exit(f"error: {s} for {cve} is not in {repo}")
+            out.append((full, "given with --fix"))
+        return out, []
+    refs = search_refs(repo)
+    found = {}
+    urls = record_urls(recs)
+    for url in urls:
+        for rx in SHA_IN_URL:
+            for s in rx.findall(url):
+                full = commit_exists(repo, s)
+                if full:
+                    found.setdefault(full, "CVE record reference")
+    if kernel:  # the kernel CNA lists the exact fixes; history is huge
+        return list(found.items()), []
+    for kind, num in record_tickets(urls, repo_url):
+        shas = commits_for_ticket(repo, refs, kind, num)
+        label = {"pull": "pull request", "merge_requests": "merge request"}.get(kind, "issue")
+        if len(shas) <= MAX_TICKET_COMMITS:
+            for s in shas:
+                found.setdefault(s, f"{label} #{num} in the CVE record")
+    for s in git_grep_log(repo, refs, cve.replace("-", "[-_]") + "($|[^0-9])"):
+        found.setdefault(s, "commit message names the CVE")
+    # an advisory file (glibc advisories/GLIBC-SA-*) lists the fix commits
+    for s in list(found):
+        for adv in [f for f in touched_files(repo, s) if ADVISORY.search(f)]:
+            text = run(["git", "-C", repo, "show", f"{s}:{adv}"], check=False).stdout
+            if cve not in text:
+                continue
+            for m in re.findall(r"^Fix-Commit:\s*([0-9a-f]{7,40})", text, re.M):
+                full = commit_exists(repo, m)
+                if full:
+                    found.setdefault(full, "advisory " + os.path.basename(adv))
+    related = {}
+    for s in list(found):
+        for sib in series_siblings(repo, s, refs):
+            if sib not in found:
+                related.setdefault(sib, f"same author and files as {s[:12]}, within 2 days")
+    return dedupe(repo, found), dedupe(repo, related)
 
 
 def touched_files(repo, sha):
@@ -294,10 +557,10 @@ def touched_files(repo, sha):
     return [l for l in r.stdout.splitlines() if l]
 
 
-def fix_in_source(repo, sha, srcdir, code_files):
+def fix_in_source(repo, sha, srcdir, files):
     """True if the fix can be reverse-applied to srcdir, i.e. it is there."""
     patch = run(["git", "-C", repo, "format-patch", "-1", "--stdout", sha]
-                + ["--"] + code_files).stdout
+                + ["--"] + files).stdout
     with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as t:
         t.write(patch)
     try:
@@ -308,87 +571,211 @@ def fix_in_source(repo, sha, srcdir, code_files):
         os.unlink(t.name)
 
 
+def subject_key(subject):
+    """Backports keep the subject, maybe with a '[3.14]' prefix or a
+    '(GH-N)' suffix: one key for the fix and its backports."""
+    s = re.sub(r"^(\[[^\]]*\]\s*)+", "", subject)
+    s = re.sub(r"\s*\((#|[Gg][Hh]-)\d+\)\s*$", "", s)
+    return s.strip().lower()
+
+
 # ---------------------------------------------------------------- analysis
 
-def decide_by_files(res, files, compiled, origin):
-    code = [f for f in files if is_code(f)]
-    used = [f for f in code if compiled.has(f)]
-    if not code:
+def file_status(f, compiled, src, ship):
+    """('used' | 'unused' | 'not-shipped' | 'unknown', evidence) of one
+    changed file."""
+    if f.endswith(".in"):
+        names = [f[:-3]]
+    else:
+        names = [f]
+    if is_script(names[0]):
+        if ship is None:
+            return "unknown", "script; no package data to see if it is installed"
+        inst = ship.installed_as(names[0])
+        if not inst:
+            return "unused", "not installed by any package"
+        img = [x for x in inst if x[2]]
+        if img:
+            return "used", f"installed as {img[0][0]} ({img[0][1]})"
+        return "not-shipped", f"in package {inst[0][1]}, not in the image"
+    hits = compiled.matches(names[0])
+    if not hits and src:
+        t = src.map(f) or src.map(names[0])
+        if t:
+            t = t[:-3] if t.endswith(".in") else t
+            hits = compiled.matches(t)
+    if not hits and f.endswith(".in"):  # generated file, matched by name
+        h = compiled.by_name.get(os.path.basename(names[0]), [])
+        hits = h if len(h) == 1 else []
+    if hits:
+        bins = set()
+        for h in hits:
+            bins |= compiled.bins.get(h, set())
+        if ship is not None and bins:
+            info = [(b, ship.binary(b)) for b in sorted(bins)]
+            if all(i for _b, i in info):
+                img = [(b, i[0]) for b, i in info if i[1]]
+                if img:
+                    return "used", f"in {img[0][0]} ({img[0][1]})"
+                return "not-shipped", (f"compiled into {info[0][0]} ({info[0][1][0]}), "
+                                       "not in the image")
+        return "used", "compiled"
+    if f.endswith(HEADER_EXT) and not compiled.complete_headers:
+        if not src:
+            return "unknown", "headers are not fully listed in debug info"
+        t = src.map(f)
+        if not t:
+            return "unused", "not in your source tree"
+        if t in src.reachable(compiled):
+            return "used", "included by compiled files"
+        return "unused", "not included by any compiled file"
+    if src and not src.map(f) and not src.map(names[0]):
+        return "unused", "not in your source tree"
+    return "unused", "not compiled"
+
+
+def decide(res, files, compiled, src, ship, origin):
+    """Verdict from the files a fix changes (or the record names)."""
+    rel = [f for f in files if is_relevant(f)]
+    if not rel:
         res["why"] = f"{origin} names no source files"
-    elif used:
+        return res
+    st = {f: file_status(f, compiled, src, ship) for f in rel}
+    used = [f for f in rel if st[f][0] == "used"]
+    used_body = [f for f in used if not f.endswith(HEADER_EXT)]
+    body = [f for f in rel if not f.endswith(HEADER_EXT)]
+    unknown = [f for f in rel if st[f][0] == "unknown"]
+    gone = [f for f in rel if st[f][0] == "not-shipped"]
+
+    def ev(fs):
+        return "; ".join(f"{f}: {st[f][1]}" for f in fs[:3]) + (
+            f" (+{len(fs) - 3} more)" if len(fs) > 3 else "")
+
+    if used_body or (used and not body):
         res["verdict"] = "AFFECTED"
-        res["why"] = f"{', '.join(used[:5])} is compiled ({origin})"
+        res["why"] = ev(used)
+    elif used:
+        res["why"] = (f"only headers are used ({ev(used)}); the changed "
+                      f"{short_list(body)} {'is' if len(body) == 1 else 'are'} not: "
+                      "likely not affected, check the header change")
+    elif unknown:
+        res["why"] = ev(unknown)
     else:
         res["verdict"] = "NOT_AFFECTED"
-        res["why"] = (f"{origin} names only {', '.join(code[:5])}"
-                      f"{' ...' if len(code) > 5 else ''}, not compiled in this build")
+        res["why"] = f"{origin} {ev(gone + [f for f in rel if f not in gone])}"
+        if gone:
+            res["justification"] = "component_not_present"
+            res["image_specific"] = True
     return res
 
 
+class History:
+    """Commits in the history of HEAD of a (kernel) source tree, read once."""
+
+    def __init__(self, path):
+        self.path, self._set = path, None
+
+    def has(self, sha):
+        if self._set is None:
+            print(f"   reading the git history of {self.path} (once) ...", flush=True)
+            self._set = set(run(["git", "-C", self.path, "rev-list", "HEAD"],
+                                check=False).stdout.split())
+        if len(sha) < 40:
+            full = commit_exists(self.path, sha)
+            return bool(full) and full in self._set
+        return sha in self._set
+
+    def fixed(self, recs):
+        """A fix commit from the record that is in the history."""
+        for url in record_urls(recs):
+            for rx in SHA_IN_URL:
+                for s in rx.findall(url):
+                    if self.has(s):
+                        return s
+        return None
+
+
 def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
-            record_files=False):
-    res = {"cve": cve, "fixes": [], "verdict": "REVIEW", "why": ""}
+            record_files=False, ship=None, repo_url=None, src=None, kgit=None):
+    res = {"cve": cve, "fixes": [], "related": [], "verdict": "REVIEW", "why": ""}
+    if ship is not None and not ship.any_in_image():
+        res.update(verdict="NOT_AFFECTED", justification="component_not_present",
+                   image_specific=True, method="image",
+                   why=f"no package of this recipe is installed in the image ({ship.origin})")
+        return res
+    recs = cve_records(cve, dbs)
     if record_files:
-        files = record_program_files(cve_records(cve, dbs))
+        fixed = kgit.fixed(recs) if kgit else None
+        if fixed:
+            res.update(verdict="FIXED", method="record",
+                       why=f"fix {fixed[:12]} from the CVE record is in the history of {kgit.path}")
+            return res
+        files = record_program_files(recs)
         if files:
             res["method"] = "record"
-            return decide_by_files(res, files, compiled, "the CVE record")
+            return decide(res, files, compiled, None, None, "the CVE record names")
         if not repo:
             res["why"] = "the CVE record names no files"
             return res
+    if src is None and srcdir and os.path.isdir(srcdir):
+        src = Source(srcdir)
+    if repo_url is None and repo:
+        repo_url = run(["git", "-C", repo, "remote", "get-url", "origin"],
+                       check=False).stdout.strip() or None
     res["method"] = "fix-commit"
-    fixes = find_fixes(cve, repo, overrides, dbs, kernel)
-    code, other = set(), set()
-    for sha, where in fixes:
-        files = touched_files(repo, sha)
-        subj = run(["git", "-C", repo, "log", "-1", "--format=%s", sha]).stdout.strip()
-        res["fixes"].append({"sha": sha[:12], "subject": subj, "found": where,
-                             "files": files})
-        for f in files:
-            (code if is_code(f) else other).add(f)
-    if not fixes:
-        res["why"] = "no fix commit found in the CVE record or commit log"
-        return res
-    if not code:
-        res["why"] = ("the fix commit(s) change no source code ("
-                      + ", ".join(sorted(other)[:3])
-                      + "); probably not the real fix, check by hand")
-        return res
+    fixes, related = find_fixes(cve, repo, overrides, recs, kernel, repo_url)
+    for sha, where in fixes + related:
+        entry = {"sha": sha[:12], "found": where, "files": touched_files(repo, sha),
+                 "subject": run(["git", "-C", repo, "log", "-1", "--format=%s",
+                                 sha]).stdout.strip()}
+        (res["fixes"] if (sha, where) in fixes else res["related"]).append(entry)
+    blobs = record_blob_files(record_urls(recs), repo_url)
 
-    code = sorted(code)
-    # commits that change no code (release commits, docs) are not the fix
-    noise = [f for f in res["fixes"] if not any(is_code(x) for x in f["files"])]
+    noise = [f for f in res["fixes"] if not any(is_relevant(x) for x in f["files"])]
     res["fixes"] = [f for f in res["fixes"] if f not in noise]
     note = ""
     if noise:
-        note = ("; ignored " + ", ".join(f["sha"] for f in noise)
-                + " (changes no code)")
+        note = (f"; ignored {len(noise)} commit{'s that change' if len(noise) > 1 else ' that changes'}"
+                " no source code")
+    if res["related"]:
+        note += "; related, check: " + short_list([f["sha"] for f in res["related"]])
+
+    if not res["fixes"]:
+        if blobs:
+            res["method"] = "record-files"
+            decide(res, blobs, compiled, src, ship, "the CVE record points at")
+            res["why"] += "; no fix commit found" + note
+        elif noise:
+            res["why"] = ("the commits found change no source code ("
+                          + short_list(sorted({x for f in noise for x in f["files"]}))
+                          + "); check by hand")
+        else:
+            res["why"] = "no fix commit found in the CVE record or commit log"
+        return res
+
+    files = sorted({x for f in res["fixes"] for x in f["files"] if is_relevant(x)})
+    # one group per fix; backports of the same fix to other branches share it
+    groups = {}
+    for f in res["fixes"]:
+        groups.setdefault(subject_key(f["subject"]), []).append(f)
     if srcdir:
-        relevant = [f for f in res["fixes"] if any(x in code for x in f["files"])]
-        if relevant and all(fix_in_source(repo, f["sha"], srcdir,
-                                          [x for x in f["files"] if x in code])
-                            for f in relevant):
+        def applied(f):
+            fs = [x for x in f["files"] if is_relevant(x)]
+            return fs and fix_in_source(repo, f["sha"], srcdir, fs)
+        if all(any(applied(f) for f in g) for g in groups.values()):
             res["verdict"] = "FIXED"
-            res["why"] = "the fix is already applied in " + srcdir
+            res["why"] = (f"the fix ({', '.join(g[0]['sha'] for g in groups.values())}) "
+                          f"is already applied in {srcdir}")
             return res
 
-    used = [f for f in code if compiled.has(f)]
-    unsure = [f for f in code if f not in used and f.endswith(HEADER_EXT)
-              and not compiled.complete_headers]
-    shas = ", ".join(f["sha"] for f in res["fixes"])
-    res["note"] = note
-    if used:
-        res["verdict"] = "AFFECTED"
-        res["why"] = (f"{', '.join(used)} is compiled; backport {shas}")
-    elif unsure:
-        res["why"] = (f"{', '.join(unsure)} not seen in {compiled.origin}, "
-                      "but headers are not fully listed there")
+    decide(res, files, compiled, src, ship, "the fix changes")
+    shas = ", ".join(g[0]["sha"] + (f" (or {len(g) - 1} backport{'s' if len(g) > 2 else ''})"
+                                    if len(g) > 1 else "")
+                     for g in groups.values())
+    if res["verdict"] == "AFFECTED":
+        res["why"] += f"; backport {shas}"
     else:
-        res["verdict"] = "NOT_AFFECTED"
-        many = len(res["fixes"]) > 1
-        res["why"] = (f"fix{'es' if many else ''} {shas} "
-                      f"change{'' if many else 's'} only {', '.join(code)}, "
-                      "not compiled in this build")
+        res["why"] += f"; fix {shas}"
     res["why"] += note
     return res
 
@@ -407,7 +794,7 @@ def openvex(results, cpe, author):
         s = {"vulnerability": {"name": r["cve"]}, "products": [product],
              "status": VEX_STATUS[r["verdict"]], "timestamp": now}
         if r["verdict"] == "NOT_AFFECTED":
-            s["justification"] = "vulnerable_code_not_present"
+            s["justification"] = r.get("justification", "vulnerable_code_not_present")
             s["impact_statement"] = r["why"]
         elif r["verdict"] == "AFFECTED":
             s["action_statement"] = r["why"]
@@ -420,8 +807,12 @@ def openvex(results, cpe, author):
 
 
 def cve_status_lines(results):
+    """Recipe-level statuses only: a verdict that depends on what one image
+    installs belongs in that image's OpenVEX, not in the recipe."""
     out = []
     for r in results:
+        if r.get("image_specific"):
+            continue
         why = r["why"].replace('"', "'")
         if r["verdict"] == "NOT_AFFECTED":
             out.append(f'CVE_STATUS[{r["cve"]}] = "not-applicable-config: {why}"')
@@ -441,6 +832,7 @@ def cves_from_yocto_report(path, package):
                     if i.get("status") == "Unpatched"]
             return cves, p.get("cpes", [])
     sys.exit(f"error: package {package} not in {path}")
+
 
 # ---------------------------------------------------------------- image scan
 
@@ -469,7 +861,9 @@ OE_DIRS = {"build", "image", "package", "packages-split", "pkgdata",
            "license-destdir", "pseudo", "spdx", "deploy-rpms", "deploy-ipks",
            "deploy-debs", "deploy-source-date-epoch", "sources"}
 SRC_MARKERS = ("Makefile", "configure", "configure.ac", "CMakeLists.txt",
-               "meson.build", "Makefile.in", "Kconfig", "setup.py")
+               "meson.build", "Makefile.in", "Kconfig", "setup.py",
+               "Configure", "build.info", "README", "README.md", "LICENSE",
+               "COPYING")
 
 
 def recipe_workdir(tmpdir, pn):
@@ -487,20 +881,20 @@ def recipe_workdir(tmpdir, pn):
 
 def recipe_source(wd, pn):
     """The patched source tree (${S}) inside WORKDIR, or None."""
+    key = re.sub(r"\d+$", "", pn.split("-")[0]).lower()
     for base in (os.path.join(wd, "sources"), wd):
         if not os.path.isdir(base):
             continue
         if os.path.isdir(os.path.join(base, "git")):
             return os.path.join(base, "git")
-        cands = [os.path.join(base, d) for d in os.listdir(base)
-                 if d not in OE_DIRS and not d.startswith(".")
-                 and os.path.isdir(os.path.join(base, d))
-                 and any(os.path.exists(os.path.join(base, d, m)) for m in SRC_MARKERS)]
-        if len(cands) > 1:
-            key = re.sub(r"\d+$", "", pn.split("-")[0]).lower()
-            cands = [c for c in cands if os.path.basename(c).lower().startswith(key)] or cands
-        if cands:
-            return cands[0]
+        dirs = [os.path.join(base, d) for d in sorted(os.listdir(base))
+                if d not in OE_DIRS and not d.startswith((".", "deploy-"))
+                and os.path.isdir(os.path.join(base, d))]
+        cands = [d for d in dirs
+                 if any(os.path.exists(os.path.join(d, m)) for m in SRC_MARKERS)]
+        named = [d for d in (cands or dirs) if os.path.basename(d).lower().startswith(key)]
+        if named or cands:
+            return (named or cands)[0]
     return None
 
 
@@ -513,6 +907,19 @@ def recipe_compiled(wd, src):
             if c:
                 return c
     return compiled_from_yocto(wd, strict=False)
+
+
+def recipe_ship(a, wd, pn, installed):
+    if installed is None:
+        return None
+    pkgs = recipe_packages(wd, a.tmpdir, pn)
+    if not pkgs:
+        return None
+    deployed = bool(wd) and any(os.listdir(d) for d in
+                                glob.glob(os.path.join(wd, "deploy-*"))
+                                if os.path.isdir(d) and not d.endswith(
+                                    ("-rpms", "-ipks", "-debs", "-source-date-epoch")))
+    return Ship(pkgs, installed, deployed, os.path.basename(a.manifest))
 
 
 def ensure_repo(url, cache, fetch):
@@ -529,18 +936,44 @@ def ensure_repo(url, cache, fetch):
     return path if r.returncode == 0 else None
 
 
+def count(res):
+    counts = {}
+    for r in res:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    return ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+
+
+def write_recipe(a, pn, p, res, results, statements, default_cpe):
+    results += res
+    lines = cve_status_lines(res)
+    if lines:
+        with open(os.path.join(a.out, "cve-status", pn + ".inc"), "w") as f:
+            f.write("\n".join(lines) + "\n")
+    cpe = (p.get("cpes") or [default_cpe])[0]
+    statements += openvex(res, cpe, a.author)["statements"]
+
+
 def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
     """Kernel: the CVE record names the affected files, and the kbuild
     .o.cmd files list everything compiled, headers included, without
-    debug info. With --compare, also run the fix-commit method on the same
-    CVEs to measure how well it agrees."""
+    debug info. A fix commit from the record that is in the kernel source's
+    git history means FIXED. With --compare, also run the fix-commit method
+    on the same CVEs to measure how well it agrees."""
     wd = recipe_workdir(a.tmpdir, pn)
     bdir = a.kernel_build or (os.path.join(wd, "build") if wd else None)
     compiled = compiled_from_kbuild(bdir, strict=False) if bdir and os.path.isdir(bdir) else None
     if not compiled:
         return (pn, len(cves), "skipped: no kernel build with .o.cmd files, add --kernel-build")
+    kgit = None
+    for cand in ([a.kernel_source] if a.kernel_source else
+                 [os.path.realpath(os.path.join(bdir, "source")), bdir]):
+        top = run(["git", "-C", cand, "rev-parse", "--show-toplevel"], check=False).stdout.strip()
+        if top and os.path.realpath(top) == os.path.realpath(cand):
+            kgit = History(cand)
+            break
     print(f"== {pn} {p.get('version', '')}: {len(cves)} CVEs, "
-          f"{len(compiled.files)} compiled files ({compiled.origin})", flush=True)
+          f"{len(compiled.files)} compiled files ({compiled.origin}); "
+          f"git history: {kgit.path if kgit else 'not found, no backport check'}", flush=True)
     krepo = None
     if a.compare:
         url = repos.get(pn) or repos.get("linux")
@@ -548,8 +981,9 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
             ensure_repo(url, a.repos_dir, not a.no_fetch) if url else None)
     res, agree = [], {}
     for c in cves:
-        r = analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True)
-        if krepo and r.get("method") == "record":
+        r = analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True,
+                    kgit=kgit)
+        if krepo and r.get("method") == "record" and r["verdict"] != "FIXED":
             try:
                 r2 = analyse(c, krepo, compiled, {}, dbs, None, kernel=True)
             except Exception as e:
@@ -559,13 +993,8 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
             agree[k] = agree.get(k, 0) + 1
         r["package"] = pn
         res.append(r)
-    results += res
-    lines = cve_status_lines(res)
-    if lines:
-        with open(os.path.join(a.out, "cve-status", pn + ".inc"), "w") as f:
-            f.write("\n".join(lines) + "\n")
-    cpe = (p.get("cpes") or ["cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*"])[0]
-    statements += openvex(res, cpe, a.author)["statements"]
+    write_recipe(a, pn, p, res, results, statements,
+                 "cpe:2.3:o:linux:linux_kernel:*:*:*:*:*:*:*:*")
     if agree:
         lines = ["record files vs fix commit (same CVEs):"]
         lines += [f"  record {k[0]:<13} fix-commit {k[1]:<13} {v}"
@@ -573,10 +1002,7 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
         with open(os.path.join(a.out, "compare-" + pn + ".txt"), "w") as f:
             f.write("\n".join(lines) + "\n")
         print("\n".join(lines))
-    counts = {}
-    for r in res:
-        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
-    return (pn, len(cves), ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    return (pn, len(cves), count(res))
 
 
 def scan_main(argv):
@@ -586,6 +1012,8 @@ def scan_main(argv):
     ap.add_argument("--report", required=True,
                     help="the image .sbom-cve-check.yocto.json report")
     ap.add_argument("--tmpdir", required=True, help="the build TMPDIR")
+    ap.add_argument("--manifest", help="the image .manifest (default: next to --report); "
+                    "'none' to not check what the image installs")
     ap.add_argument("--repos-dir", default=os.path.expanduser("~/.cache/cvereach/repos"),
                     help="where upstream repositories are cloned")
     ap.add_argument("--repo", action="append", default=[],
@@ -595,6 +1023,8 @@ def scan_main(argv):
                     help="also check linux-* recipes (files named in the CVE records)")
     ap.add_argument("--kernel-build", help="kernel build directory with .o.cmd files "
                     "(default: WORKDIR/build)")
+    ap.add_argument("--kernel-source", help="kernel source git tree, for the backport "
+                    "check (default: the build directory's 'source' link)")
     ap.add_argument("--compare", action="store_true",
                     help="kernel: also run the fix-commit method and compare "
                     "(clones torvalds/linux unless --repo linux=PATH)")
@@ -606,8 +1036,17 @@ def scan_main(argv):
     dbroot = os.path.join(a.tmpdir, "deploy", "sbom-cve-check", "databases")
     dbs = {k: os.path.join(dbroot, d) for k, d in (("cvelist", "cvelist"), ("nvd", "nvd-fkie"))
            if os.path.isdir(os.path.join(dbroot, d))}
+    print(f"cvereach {VERSION}")
     print("CVE records: " + (", ".join(f"{k} ({v})" for k, v in dbs.items())
                              or "no local databases, fetching cvelistV5 from GitHub"))
+    if not a.manifest:
+        guess = re.sub(r"\.sbom-cve-check\.yocto\.json$", ".manifest", a.report)
+        a.manifest = guess if guess != a.report and os.path.exists(guess) else None
+    elif a.manifest == "none":
+        a.manifest = None
+    installed = read_manifest(a.manifest) if a.manifest else None
+    print("Image: " + (f"{a.manifest} ({len(installed)} packages)" if installed is not None
+                       else "no manifest, not checking what the image installs"))
     repos = dict(REPOS)
     for item in a.repo:
         k, _, v = item.partition("=")
@@ -628,41 +1067,48 @@ def scan_main(argv):
             else:
                 rows.append(scan_kernel(a, p, pn, cves, dbs, repos, results, statements))
             continue
+        default_cpe = f"cpe:2.3:a:*:{pn}:{p.get('version', '*')}:*:*:*:*:*:*:*"
+        wd = recipe_workdir(a.tmpdir, pn)
+        ship = recipe_ship(a, wd, pn, installed)
+        print(f"== {pn} {p.get('version', '')}: {len(cves)} CVEs", flush=True)
+        if ship is not None and not ship.any_in_image():
+            res = [analyse(c, None, None, {}, dbs, None, ship=ship) for c in cves]
+            for r in res:
+                r["package"] = pn
+            print(f"   no package of {pn} is installed in the image: "
+                  f"{len(cves)} CVEs NOT_AFFECTED", flush=True)
+            write_recipe(a, pn, p, res, results, statements, default_cpe)
+            rows.append((pn, len(cves), count(res) + " (not installed)"))
+            continue
         url = repos.get(pn)
         if not url:
             rows.append((pn, len(cves), "skipped: no upstream repository, add --repo"))
             continue
-        print(f"== {pn} {p.get('version', '')}: {len(cves)} CVEs", flush=True)
-        repo = url if os.path.isdir(url) else ensure_repo(url, a.repos_dir, not a.no_fetch)
-        wd = recipe_workdir(a.tmpdir, pn)
-        src = recipe_source(wd, pn) if wd else None
-        compiled = recipe_compiled(wd, src) if wd else None
+        local = os.path.isdir(url)
+        repo = url if local else ensure_repo(url, a.repos_dir, not a.no_fetch)
+        srcdir = recipe_source(wd, pn) if wd else None
+        compiled = recipe_compiled(wd, srcdir) if wd else None
         if not repo or not compiled:
             why = "clone failed" if not repo else "no compiled-file data in WORKDIR"
             rows.append((pn, len(cves), "skipped: " + why))
             continue
         print(f"   {len(compiled.files)} compiled files ({compiled.origin}); "
-              f"source: {src or 'not found, no backport check'}", flush=True)
+              f"source: {srcdir or 'not found, no backport check'}"
+              + ("" if ship is None else f"; {len(ship.pkgs)} packages"), flush=True)
+        src = Source(srcdir) if srcdir else None
         res = []
         for c in cves:
             try:
-                r = analyse(c, repo, compiled, {}, dbs, src)
+                r = analyse(c, repo, compiled, {}, dbs, srcdir, ship=ship,
+                            repo_url=None if local else url, src=src)
             except Exception as e:  # keep going, report it
-                r = {"cve": c, "fixes": [], "verdict": "REVIEW", "why": f"error: {e}"}
+                r = {"cve": c, "fixes": [], "related": [], "verdict": "REVIEW",
+                     "why": f"error: {type(e).__name__}: {e}"}
             r["package"] = pn
             res.append(r)
             print(f"   {c}  {r['verdict']}: {r['why']}", flush=True)
-        results += res
-        lines = cve_status_lines(res)
-        if lines:
-            with open(os.path.join(a.out, "cve-status", pn + ".inc"), "w") as f:
-                f.write("\n".join(lines) + "\n")
-        cpe = (p.get("cpes") or [f"cpe:2.3:a:*:{pn}:{p.get('version', '*')}:*:*:*:*:*:*:*"])[0]
-        statements += openvex(res, cpe, a.author)["statements"]
-        counts = {}
-        for r in res:
-            counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
-        rows.append((pn, len(cves), ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))))
+        write_recipe(a, pn, p, res, results, statements, default_cpe)
+        rows.append((pn, len(cves), count(res)))
 
     doc = openvex([], "", a.author)
     doc["statements"] = statements
@@ -673,6 +1119,11 @@ def scan_main(argv):
     width = max([len(r[0]) for r in rows] + [7])
     table = [f"{'recipe'.ljust(width)}  CVEs  result", "-" * (width + 40)]
     table += [f"{r[0].ljust(width)}  {str(r[1]).rjust(4)}  {r[2]}" for r in rows]
+    total = {}
+    for r in results:
+        total[r["verdict"]] = total.get(r["verdict"], 0) + 1
+    table += ["-" * (width + 40),
+              f"{'total'.ljust(width)}  {str(len(results)).rjust(4)}  {count(results)}"]
     with open(os.path.join(a.out, "summary.txt"), "w") as f:
         f.write("\n".join(table) + "\n")
     print("\n" + "\n".join(table))
@@ -685,6 +1136,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cves", nargs="*", help="CVE IDs")
+    ap.add_argument("--version", action="version", version="cvereach " + VERSION)
     ap.add_argument("--repo", required=True, help="upstream git repository")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--yocto-workdir", help="recipe WORKDIR after do_package")
@@ -732,17 +1184,17 @@ def main():
     print(f"compiled files: {len(compiled.files)} from {compiled.origin}\n")
 
     dbs = {"cvelist": a.cvelist, "nvd": a.nvd}
-    results = [analyse(c, a.repo, compiled, overrides, dbs, a.source)
+    src = Source(a.source) if a.source else None
+    results = [analyse(c, a.repo, compiled, overrides, dbs, a.source, src=src)
                for c in sorted(set(cves))]
     for r in results:
         print(f"{r['cve']}  {r['verdict']}")
         for f in r["fixes"]:
             print(f"    fix {f['sha']} \"{f['subject']}\" ({f['found']})")
+        for f in r["related"]:
+            print(f"    related {f['sha']} \"{f['subject']}\" ({f['found']})")
         print(f"    {r['why']}\n")
-    counts = {}
-    for r in results:
-        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
-    print("summary: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    print("summary: " + count(results))
 
     if a.openvex:
         if not a.cpe:
