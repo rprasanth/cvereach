@@ -123,6 +123,15 @@ class Parsers(unittest.TestCase):
         self.assertNotIn("include/d.h", reach)
 
 
+class Kernel(unittest.TestCase):
+    def test_base_tag(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "Makefile"), "w") as f:
+            f.write("# SPDX\nVERSION = 7\nPATCHLEVEL = 2\nSUBLEVEL = 15\n")
+        self.assertEqual(c.kernel_base_tag(d, ""), "v7.2")
+        self.assertEqual(c.kernel_base_tag("/nonexistent", "6.12.27+git"), "v6.12")
+
+
 class Decide(unittest.TestCase):
     def comp(self, files, bins=None):
         return c.Compiled(files, "t", False, bins)
@@ -237,7 +246,7 @@ class EndToEnd(unittest.TestCase):
             "CVE-2026-5010": "REVIEW",        # CVE id must not match CVE-2026-50100
             "CVE-2026-5011": "REVIEW",        # fix was reverted
             "CVE-2026-6001": "NOT_AFFECTED",  # recipe not installed
-            "CVE-2026-7001": "FIXED",         # kernel fix applied (shallow tree)
+            "CVE-2026-7001": "FIXED",         # kernel fix in mainline v7.2
             "CVE-2026-7002": "REVIEW",        # kernel: only header used
             "CVE-2026-7003": "FIXED",         # kernel: vendor backport
             "CVE-2026-7004": "AFFECTED",      # kernel module in the image
@@ -253,6 +262,8 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("backport", self.v["CVE-2026-5006"]["why"])
         self.assertIn("reverted", self.v["CVE-2026-5011"]["why"])
         self.assertTrue(self.v["CVE-2026-5004"].get("image_specific"))
+        self.assertIn("mainline v7.2", self.v["CVE-2026-7001"]["why"])
+        self.assertIn("applied in", self.v["CVE-2026-7003"]["why"])
 
     def test_outputs(self):
         for name in ("report.html", "openvex.json", "csaf-vex.json", "cyclonedx-vex.json",

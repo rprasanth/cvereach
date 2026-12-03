@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.5
+Version 0.6
 
 Does a CVE reach your build?
 
@@ -92,8 +92,10 @@ repository are needed. If a fix commit the record links to is in the git
 history of your kernel source (the build directory's `source` link, or
 `--kernel-source`), the CVE is `FIXED`. Yocto and devtool often give a
 shallow clone (a few commits): the tool says so and skips this check. With
-`--kernel-backports` it instead reverse-applies each fix patch to your kernel
-source, which also finds vendor backports with other commit ids; it needs a
+`--kernel-backports` it first checks whether the fix was already in the
+mainline release your kernel is based on (for example a fix from v6.1 in a
+7.2 kernel: some CVE records have wrong version data), then reverse-applies
+each remaining fix patch to your kernel source, which also finds vendor backports with other commit ids; it needs a
 kernel repository with the fixes (`--repo linux=PATH`, else it clones
 torvalds/linux once, blobless). This works for vendor kernels (linux-fslc, linux-imx,
 ...) too. `--compare` also runs the fix-commit method on the same kernel
@@ -167,6 +169,11 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.6
+- Kernel: a fix that mainline already had at the release your kernel is
+  based on is `FIXED` (`fixed-version`); found on a real build, where
+  sbom-cve-check reported a 2016 fix (CVE-2021-20265) for a 7.2 kernel
 
 0.5 (accuracy)
 - Kernel: a file built into a module whose package is not in the image is

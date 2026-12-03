@@ -32,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.5"
+VERSION = "0.6"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -768,6 +768,53 @@ def decide(res, files, compiled, src, ship, origin):
     return res
 
 
+def kernel_base_tag(ktree, version):
+    """Mainline tag the kernel source is based on (v7.2 for 7.2.15), from
+    its Makefile, else from the recipe version."""
+    found = {}
+    try:
+        with open(os.path.join(ktree, "Makefile"), errors="replace") as f:
+            for line in f:
+                m = re.match(r"^(VERSION|PATCHLEVEL)\s*=\s*(\d+)", line)
+                if m:
+                    found[m.group(1)] = m.group(2)
+                if len(found) == 2:
+                    break
+    except OSError:
+        pass
+    if len(found) < 2:
+        m = re.match(r"(\d+)\.(\d+)", version or "")
+        if not m:
+            return None
+        found = {"VERSION": m.group(1), "PATCHLEVEL": m.group(2)}
+    return f"v{found['VERSION']}.{found['PATCHLEVEL']}"
+
+
+def ensure_commit_graph(repo):
+    """Ancestry checks on the kernel history are slow without one."""
+    info = os.path.join(repo, ".git", "objects", "info")
+    if not os.path.isdir(info):
+        info = os.path.join(repo, "objects", "info")
+    if os.path.exists(os.path.join(info, "commit-graph")) or \
+            os.path.isdir(os.path.join(info, "commit-graphs")):
+        return
+    print(f"   writing a commit-graph for {repo} (once, about a minute) ...", flush=True)
+    run(["git", "-C", repo, "commit-graph", "write", "--reachable"], check=False)
+
+
+def mainline_fixed(krepo, tag, recs):
+    """A fix commit from the record that mainline already had at `tag`:
+    every kernel based on that release has it."""
+    for url in record_urls(recs):
+        for rx in SHA_IN_URL:
+            for s in rx.findall(url):
+                full = commit_exists(krepo, s)
+                if full and run(["git", "-C", krepo, "merge-base", "--is-ancestor", full, tag],
+                                check=False).returncode == 0:
+                    return full
+    return None
+
+
 def kernel_patch_fixed(krepo, ktree, recs):
     """A fix commit from the record whose patch is already applied to the
     kernel source tree (a backport with another commit id)."""
@@ -966,7 +1013,8 @@ def cve_status_lines(results):
         if r["verdict"] == "NOT_AFFECTED":
             out.append(f'CVE_STATUS[{r["cve"]}] = "not-applicable-config: {why}"')
         elif r["verdict"] == "FIXED":
-            out.append(f'CVE_STATUS[{r["cve"]}] = "backported-patch: {why}"')
+            kind = "fixed-version" if r.get("fixed_version") else "backported-patch"
+            out.append(f'CVE_STATUS[{r["cve"]}] = "{kind}: {why}"')
     return out
 
 
@@ -1011,6 +1059,8 @@ def yocto_report(rep, results):
                 continue
             if r["verdict"] in YOCTO_STATUS:
                 i["status"], i["detail"] = YOCTO_STATUS[r["verdict"]]
+                if r.get("fixed_version"):
+                    i["detail"] = "fixed-version"
             i["description"] = f"cvereach {r['verdict']}: {r['why']}"
     return out
 
@@ -1429,6 +1479,23 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
                         kgit=kgit, ship=kship) for c in cves}
     if a.kernel_backports and krepo and ktree:
         todo = [c for c in cves if first[c]["verdict"] in ("AFFECTED", "REVIEW")]
+        tag = kernel_base_tag(ktree, p.get("version"))
+        if tag and commit_exists(krepo, tag):
+            ensure_commit_graph(krepo)
+            hits = 0
+            for c in todo:
+                sha = mainline_fixed(krepo, tag, cve_records(c, dbs))
+                if sha:
+                    hits += 1
+                    first[c] = {"cve": c, "fixes": [], "related": [], "verdict": "FIXED",
+                                "method": "record", "fixed_version": True,
+                                "why": f"fix {sha[:12]} from the CVE record is in mainline "
+                                       f"{tag}, which this kernel is based on"}
+            todo = [c for c in todo if first[c]["verdict"] != "FIXED"]
+            print(f"   {hits} CVEs fixed in mainline before {tag} (the version record is "
+                  "wrong for them)", flush=True)
+        else:
+            print(f"   mainline tag {tag} not in {krepo}: version check skipped", flush=True)
         print(f"   backport check: {len(todo)} CVEs against {ktree} (downloads each fix "
               "once, several at a time; this takes a while)", flush=True)
         done = 0
