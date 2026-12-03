@@ -116,6 +116,12 @@ S["c8"] = commit(up, "old: fix CVE-2026-5007", author="drh <>")
 edit(up, "src/net.c", "net line 25 */", "net line 25 other */")
 S["c10"] = commit(up, "net: fix CVE-2026-50100", author="Carol <carol@example.org>")
 
+edit(up, "src/net.c", "net line 27 */", "net line 27 bound check */")
+S["c11"] = commit(up, "net: bound check (CVE-2026-5011)", author="Carol <carol@example.org>")
+full11 = git(up, "rev-parse", "HEAD")
+edit(up, "src/net.c", "net line 27 bound check */", "net line 27 */")
+S["c11r"] = commit(up, f'Revert "net: bound check (CVE-2026-5011)"\n\nThis reverts commit {full11}.',
+                   author="Carol <carol@example.org>")
 edit(up, "NEWS", "news\n", "news\n1.1: CVE-2026-5001 CVE-2026-5006\n")
 S["rel"] = commit(up, "Release 1.1\n\nFixes CVE-2026-5001 and CVE-2026-5006.", author="Rel <rel@example.org>")
 
@@ -143,6 +149,10 @@ write(f"{rt}/libfoo-tools", 'FILES_INFO:libfoo-tools: {"/usr/lib/libfoo/tool.py"
 write(f"{rt}/libfoo-ptest", 'FILES_INFO:libfoo-ptest: {"/usr/lib/libfoo/ptest/runtests": 10}\n')
 write(f"{rt}/libfoo-dev", 'FILES_INFO:libfoo-dev: {"/usr/include/foo.h": 10}\n')
 write(f"{rt}/libfoo.packaged", "")
+for pkg, path in (("libfoo", "usr/lib/libfoo.so.1"), ("libfoo-bin", "usr/bin/footool")):
+    os.makedirs(os.path.dirname(f"{wd}/packages-split/{pkg}/{path}"), exist_ok=True)
+    with open(f"{wd}/packages-split/{pkg}/{path}", "wb") as f:
+        f.write(b"\x7fELF" + b"\0" * 60)
 
 # barlib: built, not installed
 bwd = os.path.join(tmp, "work", "cortexa9", "barlib", "2.0")
@@ -175,14 +185,26 @@ kb = os.path.join(ROOT, "kbuild")
 write(f"{kb}/drivers/foo/.foo.o.cmd",
       "source_drivers/foo/foo.o := drivers/foo/foo.c\n\ndeps_drivers/foo/foo.o := \\\n"
       "  include/linux/foo.h \\\n  $(wildcard include/config/FOO) \\\n\n")
+write(f"{kb}/drivers/bar/.bar.o.cmd",
+      "source_drivers/bar/bar.o := drivers/bar/bar.c\n\ndeps_drivers/bar/bar.o := \\\n"
+      "  include/linux/foo.h \\\n\n")
+write(f"{kb}/drivers/bar/bar.mod", "drivers/bar/bar.o\n")
+write(f"{kb}/drivers/baz/.baz.o.cmd", "source_drivers/baz/baz.o := drivers/baz/baz.c\n\n")
+write(f"{kb}/drivers/baz/baz.mod", "drivers/baz/baz.o\n")
+write(f"{kb}/scripts/dtc/.dtc.o.cmd", "source_scripts/dtc/dtc.o := scripts/dtc/dtc.c\n\n")
 os.symlink(ksrc, f"{kb}/source")
-os.makedirs(os.path.join(tmp, "work", "machine", "linux-test", "7.2"))
+kwd = os.path.join(tmp, "work", "machine", "linux-test", "7.2")
+write(f"{kwd}/pkgdata/runtime/kernel-module-bar-7.2",
+      'FILES_INFO:kernel-module-bar-7.2: {"/lib/modules/7.2/kernel/drivers/bar/bar.ko": 1}\n')
+write(f"{kwd}/pkgdata/runtime/kernel-module-baz-7.2",
+      'FILES_INFO:kernel-module-baz-7.2: {"/lib/modules/7.2/kernel/drivers/baz/baz.ko": 1}\n')
+os.makedirs(kwd, exist_ok=True)
 
 # image
 img = os.path.join(tmp, "deploy", "images", "machine")
 os.makedirs(img)
 write(f"{img}/test-image-machine.rootfs-1.manifest",
-      "libfoo1 cortexa9 1.0\nbusybox cortexa9 1.38\n")
+      "libfoo1 cortexa9 1.0\nbusybox cortexa9 1.38\nkernel-module-baz-7.2 machine 7.2\n")
 
 
 def pkg(name, cves):
@@ -191,10 +213,11 @@ def pkg(name, cves):
 
 write(f"{img}/test-image-machine.rootfs-1.sbom-cve-check.yocto.json", json.dumps({
     "version": "1", "package": [
-        pkg("libfoo", [f"CVE-2026-50{i:02d}" for i in range(1, 11)]),
+        pkg("libfoo", [f"CVE-2026-50{i:02d}" for i in range(1, 12)]),
         pkg("barlib", ["CVE-2026-6001"]),
         pkg("u-boot-x", ["CVE-2026-6002"]),
-        pkg("linux-test", ["CVE-2026-7001", "CVE-2026-7002", "CVE-2026-7003", "CVE-2026-7004"]),
+        pkg("linux-test", ["CVE-2026-7001", "CVE-2026-7002", "CVE-2026-7003", "CVE-2026-7004",
+                           "CVE-2026-7005", "CVE-2026-7006", "CVE-2026-7007"]),
     ]}))
 
 # ------------------------------------------------------------ CVE records
@@ -221,6 +244,7 @@ record("CVE-2026-5007", [])
 record("CVE-2026-5008", [f"{GH}/blob/v1.0/src/shell.c.in#L3", f"{GH}/blob/v1.0/src/recover.c#L1"])
 record("CVE-2026-5009", ["https://github.com/other/proj/pull/12"])
 record("CVE-2026-5010", [])
+record("CVE-2026-5011", [])
 record("CVE-2026-6001", [])
 record("CVE-2026-6002", [])
 record("CVE-2026-7001", [f"https://git.kernel.org/stable/c/{S['k1']}"],
@@ -232,5 +256,8 @@ record("CVE-2026-7003", [f"https://git.kernel.org/stable/c/{S['k2']}"],
 record("CVE-2026-7004", ["https://git.kernel.org/stable/c/" + "3" * 40],
        ["drivers/baz/baz.c"])
 
+record("CVE-2026-7005", ["https://git.kernel.org/stable/c/" + "5" * 40], ["drivers/bar/bar.c"])
+record("CVE-2026-7006", ["https://git.kernel.org/stable/c/" + "6" * 40], ["drivers/baz/baz.c"])
+record("CVE-2026-7007", ["https://git.kernel.org/stable/c/" + "7" * 40], ["scripts/dtc/dtc.c"])
 json.dump({k: v[:12] for k, v in S.items()}, open(os.path.join(ROOT, "shas.json"), "w"), indent=1)
 print("fixture in", ROOT)

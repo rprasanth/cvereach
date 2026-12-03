@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.4
+Version 0.5
 
 Does a CVE reach your build?
 
@@ -156,7 +156,27 @@ check" and leaves the decision to you (here it is needed too).
 - Backport detection reverse-applies the upstream patch without fuzz; a
   backport with different context is reported as not applied.
 
+## Tests
+
+```
+python3 -m unittest discover -s tests -v
+```
+
+The tests build a fake Yocto TMPDIR with upstream repositories and CVE
+records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
+the output formats.
+
 ## Changes
+
+0.5 (accuracy)
+- Kernel: a file built into a module whose package is not in the image is
+  `NOT_AFFECTED`; files built only into host tools (`scripts/`, `tools/`) too
+- U-Boot: host tools built with the boot loader are not counted as the boot
+  loader
+- Debug info: if a shipped binary has no debug info, "not compiled" is not
+  taken as proof (REVIEW instead of NOT_AFFECTED)
+- Reverts: a revert is not a fix, and a reverted fix no longer counts
+- Test suite
 
 0.4
 - New outputs: HTML report, CSAF 2.0 VEX, CycloneDX 1.6 VEX, and the input

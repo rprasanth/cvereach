@@ -32,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.4"
+VERSION = "0.5"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -152,34 +152,40 @@ def compiled_from_yocto(workdir, strict=True):
     return Compiled(bins, f"yocto debugsources in {d}", False, bins)
 
 
-def compiled_from_kbuild(builddir, strict=True):
+def compiled_from_kbuild(builddir, strict=True, objects=False):
     """Kbuild (Linux, U-Boot, BusyBox) keeps a .<obj>.o.cmd file per object
-    with the source and every header it included."""
-    files = set()
+    with the source and every header it included. With objects=True, also
+    remember which objects each file went into."""
+    files, bins = set(), {}
     src_re = re.compile(r"^source_\S+\s*:=\s*(\S+)")
     for root, _dirs, names in os.walk(builddir):
         for n in names:
             if not (n.startswith(".") and n.endswith(".o.cmd")):
                 continue
+            obj = os.path.normpath(os.path.join(os.path.relpath(root, builddir), n[1:-4]))
             with open(os.path.join(root, n), errors="replace") as f:
                 in_deps = False
                 for line in f:
                     m = src_re.match(line)
+                    tok = None
                     if m:
-                        files.add(os.path.normpath(m.group(1)))
-                        continue
-                    if line.startswith("deps_"):
+                        tok = m.group(1)
+                    elif line.startswith("deps_"):
                         in_deps = True
-                        continue
-                    if in_deps:
+                    elif in_deps:
                         tok = line.strip().rstrip("\\").strip()
                         if not tok:
                             in_deps = False
-                        elif not tok.startswith("$(wildcard"):
-                            files.add(os.path.normpath(tok))
+                        if tok.startswith("$(wildcard"):
+                            tok = None
+                    if tok:
+                        path = os.path.normpath(tok)
+                        files.add(path)
+                        if objects:
+                            bins.setdefault(path, set()).add(obj)
     if not files:
         return fail(strict, f"no kbuild .o.cmd files in {builddir}")
-    return Compiled(files, f"kbuild .o.cmd files in {builddir}", True)
+    return Compiled(files, f"kbuild .o.cmd files in {builddir}", True, bins)
 
 
 def compiled_from_elf(paths):
@@ -266,6 +272,58 @@ class Source:
 
 
 # ---------------------------------------------------------------- image
+
+class KernelShip:
+    """Where a kernel object ends up: in the kernel image (always on the
+    device), in a module (on the device only if its package is installed),
+    or in a host tool built during the build (never on the device)."""
+
+    HOST = ("scripts", "tools")
+    # top directories of kernel and U-Boot sources (anything else may be a
+    # per-configuration build directory, as U-Boot uses)
+    TOP = {"arch", "block", "board", "certs", "cmd", "common", "crypto", "disk", "drivers",
+           "dts", "env", "fs", "include", "init", "io_uring", "ipc", "kernel", "lib", "mm",
+           "net", "post", "rust", "samples", "security", "sound", "spl", "test", "tpl",
+           "usr", "virt", "api", "boot"}
+
+    def __init__(self, builddir, pkgs, installed, origin, image="kernel image"):
+        self.installed, self.origin, self.image = installed, origin, image
+        self.mod_of = {}
+        for root, _dirs, names in os.walk(builddir):
+            for n in names:
+                if not n.endswith(".mod"):
+                    continue
+                ko = os.path.normpath(os.path.join(os.path.relpath(root, builddir), n[:-4] + ".ko"))
+                with open(os.path.join(root, n), errors="replace") as f:
+                    for tok in f.read().split():
+                        if tok.endswith(".o"):
+                            self.mod_of[os.path.normpath(tok)] = ko
+        self.ko_pkg = {}
+        for _p, (name, files) in (pkgs or {}).items():
+            for f in files:
+                m = re.search(r"/kernel/(.+\.ko)(\.(xz|gz|zst))?$", f)
+                if m:
+                    self.ko_pkg[m.group(1)] = name
+
+    def any_in_image(self):
+        return True
+
+    def installed_as(self, _src):
+        return []
+
+    def binary(self, obj):
+        parts = obj.split("/")
+        if parts[0] in self.HOST or (len(parts) > 2 and parts[1] in self.HOST
+                                     and parts[0] not in self.TOP):
+            return ("host tool", False)
+        ko = self.mod_of.get(obj)
+        if not ko:
+            return (self.image, True)
+        name = self.ko_pkg.get(ko)
+        if self.installed is None or not name:
+            return None
+        return (f"module {os.path.basename(ko)}, package {name}", name in self.installed)
+
 
 def read_manifest(path):
     """Installed package names from an image .manifest (name arch version)."""
@@ -644,7 +702,8 @@ def file_status(f, compiled, src, ship):
         return "used", "compiled"
     m = GCONV_SRC.match(f)
     if m and ship is not None:
-        mods = [p for p in ship.by_name.get(m.group(1).upper() + ".so", []) if "/gconv/" in p]
+        mods = [p for p in getattr(ship, "by_name", {}).get(m.group(1).upper() + ".so", [])
+                if "/gconv/" in p]
         if mods:
             pkg, inimg = ship.binary(mods[0])
             if inimg:
@@ -692,8 +751,17 @@ def decide(res, files, compiled, src, ship, origin):
     elif unknown:
         res["why"] = ev(unknown)
     else:
+        why = f"{origin} {ev(gone + [f for f in rel if f not in gone])}"
+        nodebug = getattr(compiled, "uncovered", None)
+        guessed = [f for f in rel if st[f][1] == "not compiled"
+                   or st[f][1].startswith("not included by any compiled file")]
+        if nodebug and guessed:
+            res["why"] = (f"{why}; but {len(nodebug)} shipped binar"
+                          f"{'y has' if len(nodebug) == 1 else 'ies have'} no debug info "
+                          f"({short_list(nodebug, 2)}), so 'not compiled' is not certain")
+            return res
         res["verdict"] = "NOT_AFFECTED"
-        res["why"] = f"{origin} {ev(gone + [f for f in rel if f not in gone])}"
+        res["why"] = why
         if gone:
             res["justification"] = "component_not_present"
             res["image_specific"] = True
@@ -761,7 +829,7 @@ def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
             res["method"] = "record"
             # scripts in the kernel tree are not part of the kernel image
             return decide(res, [f for f in files if not is_script(f)] or files,
-                          compiled, None, None, "the CVE record names")
+                          compiled, None, ship, "the CVE record names")
         if not repo:
             res["why"] = "the CVE record names no files"
             return res
@@ -794,12 +862,22 @@ def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
             res["fixes"].append(entry)
     blobs = record_blob_files(record_urls(recs), repo_url)
 
+    # a revert is not a fix, and a fix that was reverted no longer counts
+    reverts = [f for f in res["fixes"] if f["subject"].startswith("Revert ")]
+    undone = set()
+    for f in reverts:
+        body = run(["git", "-C", repo, "log", "-1", "--format=%B", f["sha"]]).stdout
+        undone |= {s[:12] for s in re.findall(r"reverts commit ([0-9a-f]{12,40})", body)}
+    dropped = [f for f in res["fixes"] if f in reverts or f["sha"] in undone]
+    res["fixes"] = [f for f in res["fixes"] if f not in dropped]
     noise = [f for f in res["fixes"] if not any(is_relevant(x) for x in f["files"])]
     res["fixes"] = [f for f in res["fixes"] if f not in noise]
     note = ""
     if noise:
         note = (f"; ignored {len(noise)} commit{'s that change' if len(noise) > 1 else ' that changes'}"
                 " no source code")
+    if dropped:
+        note += f"; ignored {len(dropped)} reverted or revert commit{'s' if len(dropped) > 1 else ''}"
     if res["related"]:
         note += "; related, check: " + short_list([f["sha"] for f in res["related"]])
 
@@ -808,6 +886,9 @@ def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
             res["method"] = "record-files"
             decide(res, blobs, compiled, src, ship, "the CVE record points at")
             res["why"] += "; no fix commit found" + note
+        elif dropped:
+            res["why"] = ("the fix was reverted (" + short_list([f["sha"] for f in dropped])
+                          + "); check whether it was fixed again")
         elif any(ADVISORY.search(x) for f in noise for x in f["files"]):
             adv = sorted({os.path.basename(x) for f in noise for x in f["files"]
                           if ADVISORY.search(x)})
@@ -1202,13 +1283,46 @@ def recipe_source(wd, pn):
     return None
 
 
+def elf_without_debug(wd, compiled):
+    """Shipped ELF files that Yocto's debug sources do not cover (built
+    without debug info): for those, "not compiled" is not certain."""
+    ps = os.path.join(wd, "packages-split") if wd else ""
+    if not compiled or not compiled.bins or not os.path.isdir(ps):
+        return []
+    covered = set()
+    for b in compiled.bins.values():
+        covered |= b
+    missing = []
+    for pkg in os.listdir(ps):
+        if pkg.endswith(("-dbg", "-src", "-staticdev", "-ptest")):
+            continue
+        base = os.path.join(ps, pkg)
+        for root, dirs, names in os.walk(base):
+            dirs[:] = [d for d in dirs if d != ".debug"]
+            for n in names:
+                p = os.path.join(root, n)
+                if os.path.islink(p):
+                    continue
+                try:
+                    with open(p, "rb") as f:
+                        if f.read(4) != b"\x7fELF":
+                            continue
+                except OSError:
+                    continue
+                rel = "/" + os.path.relpath(p, base)
+                if rel not in covered:
+                    missing.append(rel)
+    return sorted(missing)
+
+
 def recipe_compiled(wd, src):
     """Kbuild dependency files are complete (headers too), so use them when
     the recipe has them; else the debug sources Yocto recorded."""
     for b in (os.path.join(wd, "build"), src):
         if b and os.path.isdir(b):
-            c = compiled_from_kbuild(b, strict=False)
+            c = compiled_from_kbuild(b, strict=False, objects=True)
             if c:
+                c.builddir = b
                 return c
     return compiled_from_yocto(wd, strict=False)
 
@@ -1270,9 +1384,16 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
     the fix-commit method on the same CVEs to measure how well it agrees."""
     wd = recipe_workdir(a.tmpdir, pn)
     bdir = a.kernel_build or (os.path.join(wd, "build") if wd else None)
-    compiled = compiled_from_kbuild(bdir, strict=False) if bdir and os.path.isdir(bdir) else None
+    compiled = (compiled_from_kbuild(bdir, strict=False, objects=True)
+                if bdir and os.path.isdir(bdir) else None)
     if not compiled:
         return (pn, len(cves), "skipped: no kernel build with .o.cmd files, add --kernel-build")
+    kship = KernelShip(bdir, recipe_packages(wd, a.tmpdir, pn), a.installed,
+                       os.path.basename(a.manifest or ""))
+    print(f"   {len(kship.mod_of)} objects in {len(set(kship.mod_of.values()))} modules"
+          + ("" if a.installed is None else
+             f"; {sum(1 for n in kship.ko_pkg.values() if n in a.installed)} of "
+             f"{len(kship.ko_pkg)} packaged modules are in the image"), flush=True)
     kgit, ktree, hist = None, None, "no git history"
     for cand in ([a.kernel_source] if a.kernel_source else
                  [os.path.realpath(os.path.join(bdir, "source")), bdir]):
@@ -1305,7 +1426,7 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
                   "add --kernel-source", flush=True)
     res, agree = [], {}
     first = {c: analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True,
-                        kgit=kgit) for c in cves}
+                        kgit=kgit, ship=kship) for c in cves}
     if a.kernel_backports and krepo and ktree:
         todo = [c for c in cves if first[c]["verdict"] in ("AFFECTED", "REVIEW")]
         print(f"   backport check: {len(todo)} CVEs against {ktree} (downloads each fix "
@@ -1400,6 +1521,7 @@ def scan_main(argv):
     elif a.manifest == "none":
         a.manifest = None
     installed = read_manifest(a.manifest) if a.manifest else None
+    a.installed = installed
     print("Image: " + (f"{a.manifest} ({len(installed)} packages)" if installed is not None
                        else "no manifest, not checking what the image installs"))
     repos = dict(REPOS)
@@ -1460,7 +1582,16 @@ def scan_main(argv):
         print(f"   {len(compiled.files)} compiled files ({compiled.origin}); "
               f"source: {srcdir or 'not found, no backport check'}"
               + ("" if ship is None else f"; {len(ship.pkgs)} packages"), flush=True)
+        if compiled and compiled.bins and not compiled.complete_headers:
+            compiled.uncovered = sorted(set(elf_without_debug(wd, compiled)).union(
+                *[elf_without_debug(w, compiled) for w, _x in extra]))
+            if compiled.uncovered:
+                print(f"   note: {len(compiled.uncovered)} shipped binaries have no debug info "
+                      f"({short_list(compiled.uncovered, 2)})", flush=True)
         src = Source(srcdir) if srcdir else None
+        if pn.startswith("u-boot") and "tools" not in pn and getattr(compiled, "builddir", None):
+            # objects under tools/ and scripts/ are host programs, not the boot loader
+            ship = KernelShip(compiled.builddir, {}, installed, "", image="boot loader image")
         res = []
         for c in cves:
             try:
