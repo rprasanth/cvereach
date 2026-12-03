@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.3
+Version 0.3.1
 
 Does a CVE reach your build?
 
@@ -139,6 +139,17 @@ check" and leaves the decision to you (here it is needed too).
   backport with different context is reported as not applied.
 
 ## Changes
+
+0.3.1 (after the first real image scan)
+- glibc: gconv modules (packaged by glibc-locale) are checked; test files
+  such as `tst-*.c` are ignored
+- A "related" commit that is a backport of a fix (same subject, or
+  "cherry picked from" it) is counted as that fix, not listed for checking
+- Headers: only files compiled into binaries in the image count
+- Messages name the shared library before a static archive
+- A glibc advisory without a fix commit is reported as such
+- Kernel: scripts named in a CVE record are not part of the kernel image
+- The summary says how many CVEs need no action
 
 0.3
 - Image check: reads the image manifest and pkgdata; CVEs of recipes,

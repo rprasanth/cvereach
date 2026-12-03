@@ -64,6 +64,7 @@ write(f"{up}/src/net.c", lines("net"))
 write(f"{up}/src/util.h", lines("util"))
 write(f"{up}/src/extra.c", '#include "util.h"\n' + lines("extra"))
 write(f"{up}/src/old.h", lines("old"))
+write(f"{up}/src/ptest.c", '#include "old.h"\n' + lines("ptest"))
 write(f"{up}/src/shell.c.in", lines("shell"))
 write(f"{up}/src/recover.c", lines("recover"))
 write(f"{up}/tools/tool.py", "".join(f"# tool line {i}\n" for i in range(30)))
@@ -102,6 +103,10 @@ S["adv"] = commit(up, "advisories: add FOO-SA-2026-0001 (CVE-2026-5005)", author
 edit(up, "src/parser.c", "parser line 15 */", "parser line 15 harden lookup */")
 S["c7"] = commit(up, "parser: harden lookup (CVE-2026-5006)")
 T[0] -= 3600 * 29  # one hour later
+edit(up, "src/parser.c", "parser line 20 */", "parser line 20 harden lookup */")
+c7full = git(up, "rev-parse", "HEAD~0")
+S["c7bp"] = commit(up, f"parser: harden lookup\n\n(cherry picked from commit {c7full})")
+T[0] -= 3600 * 29
 edit(up, "src/parser.c", "parser line 25 */", "parser line 25 cleanup */")
 S["c7b"] = commit(up, "parser: cleanup lookup")
 
@@ -129,11 +134,13 @@ for sha in (S["pr20a"], S["pr20b"]):
     subprocess.run(["patch", "-p1", "-s", "-d", src], input=patch, text=True, check=True)
 write(f"{wd}/pkgdata/debugsources/libfoo-debugsources.json", json.dumps({
     "usr/lib/libfoo.so.1": ["libfoo-1.0/src/parser.c", "libfoo-1.0/src/net.c"],
-    "usr/bin/footool": ["libfoo-1.0/shell.c"]}))
+    "usr/bin/footool": ["libfoo-1.0/shell.c"],
+    "usr/lib/libfoo/ptest/runtests": ["libfoo-1.0/src/ptest.c"]}))
 rt = f"{wd}/pkgdata/runtime"
 write(f"{rt}/libfoo", 'PKG:libfoo: libfoo1\nFILES_INFO:libfoo: {"/usr/lib/libfoo.so.1": 100}\n')
 write(f"{rt}/libfoo-bin", 'FILES_INFO:libfoo-bin: {"/usr/bin/footool": 100}\n')
 write(f"{rt}/libfoo-tools", 'FILES_INFO:libfoo-tools: {"/usr/lib/libfoo/tool.py": 10}\n')
+write(f"{rt}/libfoo-ptest", 'FILES_INFO:libfoo-ptest: {"/usr/lib/libfoo/ptest/runtests": 10}\n')
 write(f"{rt}/libfoo-dev", 'FILES_INFO:libfoo-dev: {"/usr/include/foo.h": 10}\n')
 write(f"{rt}/libfoo.packaged", "")
 
