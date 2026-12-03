@@ -31,7 +31,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -699,6 +699,19 @@ def decide(res, files, compiled, src, ship, origin):
     return res
 
 
+def kernel_patch_fixed(krepo, ktree, recs):
+    """A fix commit from the record whose patch is already applied to the
+    kernel source tree (a backport with another commit id)."""
+    for url in record_urls(recs):
+        for rx in SHA_IN_URL:
+            for s in rx.findall(url):
+                full = commit_exists(krepo, s)
+                files = [f for f in touched_files(krepo, full) if is_code(f)] if full else []
+                if files and fix_in_source(krepo, full, ktree, files):
+                    return full
+    return None
+
+
 class History:
     """Commits in the history of HEAD of a (kernel) source tree, read once."""
 
@@ -1013,25 +1026,35 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
     """Kernel: the CVE record names the affected files, and the kbuild
     .o.cmd files list everything compiled, headers included, without
     debug info. A fix commit from the record that is in the kernel source's
-    git history means FIXED. With --compare, also run the fix-commit method
-    on the same CVEs to measure how well it agrees."""
+    git history means FIXED; with --kernel-backports, so does a fix patch
+    that is already applied to the source tree. With --compare, also run
+    the fix-commit method on the same CVEs to measure how well it agrees."""
     wd = recipe_workdir(a.tmpdir, pn)
     bdir = a.kernel_build or (os.path.join(wd, "build") if wd else None)
     compiled = compiled_from_kbuild(bdir, strict=False) if bdir and os.path.isdir(bdir) else None
     if not compiled:
         return (pn, len(cves), "skipped: no kernel build with .o.cmd files, add --kernel-build")
-    kgit = None
+    kgit, ktree, hist = None, None, "no git history"
     for cand in ([a.kernel_source] if a.kernel_source else
                  [os.path.realpath(os.path.join(bdir, "source")), bdir]):
+        if not ktree and os.path.isfile(os.path.join(cand, "Makefile")) and \
+                os.path.isdir(os.path.join(cand, "kernel")):
+            ktree = cand
         top = run(["git", "-C", cand, "rev-parse", "--show-toplevel"], check=False).stdout.strip()
         if top and os.path.realpath(top) == os.path.realpath(cand):
-            kgit = History(cand)
+            ktree = ktree or cand
+            if run(["git", "-C", cand, "rev-parse", "--is-shallow-repository"],
+                   check=False).stdout.strip() == "true":
+                n = run(["git", "-C", cand, "rev-list", "--count", "HEAD"], check=False).stdout.strip()
+                hist = f"{cand} is a shallow clone ({n} commits), history check skipped"
+            else:
+                kgit = History(cand)
+                hist = f"git history: {cand}"
             break
     print(f"== {pn} {p.get('version', '')}: {len(cves)} CVEs, "
-          f"{len(compiled.files)} compiled files ({compiled.origin}); "
-          f"git history: {kgit.path if kgit else 'not found, no backport check'}", flush=True)
+          f"{len(compiled.files)} compiled files ({compiled.origin}); {hist}", flush=True)
     krepo = None
-    if a.compare:
+    if a.compare or a.kernel_backports:
         url = repos.get(pn) or repos.get("linux")
         krepo = url if url and os.path.isdir(url) else (
             ensure_repo(url, a.repos_dir, not a.no_fetch) if url else None)
@@ -1039,7 +1062,12 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
     for c in cves:
         r = analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True,
                     kgit=kgit)
-        if krepo and r.get("method") == "record" and r["verdict"] != "FIXED":
+        if a.kernel_backports and krepo and ktree and r["verdict"] in ("AFFECTED", "REVIEW"):
+            sha = kernel_patch_fixed(krepo, ktree, cve_records(c, dbs))
+            if sha:
+                r = {"cve": c, "fixes": [], "related": [], "verdict": "FIXED", "method": "record",
+                     "why": f"fix {sha[:12]} from the CVE record is applied in {ktree}"}
+        if a.compare and krepo and r.get("method") == "record" and r["verdict"] != "FIXED":
             try:
                 r2 = analyse(c, krepo, compiled, {}, dbs, None, kernel=True)
             except Exception as e:
@@ -1081,6 +1109,10 @@ def scan_main(argv):
                     "(default: WORKDIR/build)")
     ap.add_argument("--kernel-source", help="kernel source git tree, for the backport "
                     "check (default: the build directory's 'source' link)")
+    ap.add_argument("--kernel-backports", action="store_true",
+                    help="kernel: mark a CVE FIXED when the fix patch from its record is already "
+                    "applied to the kernel source (needs a kernel repository: clones "
+                    "torvalds/linux unless --repo linux=PATH)")
     ap.add_argument("--compare", action="store_true",
                     help="kernel: also run the fix-commit method and compare "
                     "(clones torvalds/linux unless --repo linux=PATH)")

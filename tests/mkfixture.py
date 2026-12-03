@@ -153,15 +153,24 @@ uwd = os.path.join(tmp, "work", "machine", "u-boot-x", "2026.10")
 write(f"{uwd}/pkgdata/runtime/u-boot-x", 'FILES_INFO:u-boot-x: {"/boot/u-boot.img": 1}\n')
 write(f"{uwd}/deploy-u-boot-x/u-boot.imx", "x")
 
-# kernel: source git tree, out-of-tree build with .o.cmd files
+# kernel: upstream repo (full history), and a shallow vendor tree with a
+# backport of the second fix under another commit id
+kfull = os.path.join(ROOT, "kfull")
+os.makedirs(kfull)
+git(kfull, "init", "-q", "-b", "main")
+write(f"{kfull}/Makefile", "VERSION = 7\n")
+write(f"{kfull}/kernel/fork.c", lines("fork"))
+write(f"{kfull}/drivers/foo/foo.c", lines("foo"))
+write(f"{kfull}/include/linux/foo.h", lines("fooh"))
+commit(kfull, "Linux 7.2")
+edit(kfull, "drivers/foo/foo.c", "foo line 3 */", "foo line 3 fix */")
+S["k1"] = commit(kfull, "foo: fix use-after-free")
 ksrc = os.path.join(ROOT, "ksrc")
-os.makedirs(ksrc)
-git(ksrc, "init", "-q", "-b", "main")
-write(f"{ksrc}/drivers/foo/foo.c", lines("foo"))
-write(f"{ksrc}/include/linux/foo.h", lines("fooh"))
-commit(ksrc, "Linux 7.2")
-edit(ksrc, "drivers/foo/foo.c", "foo line 3 */", "foo line 3 fix */")
-S["k1"] = commit(ksrc, "foo: fix use-after-free")
+subprocess.run(["git", "clone", "-q", "--depth", "1", "file://" + kfull, ksrc], check=True)
+edit(kfull, "drivers/foo/foo.c", "foo line 10 */", "foo line 10 no overflow */")
+S["k2"] = commit(kfull, "foo: fix overflow")
+edit(ksrc, "drivers/foo/foo.c", "foo line 10 */", "foo line 10 no overflow */")
+S["k2bp"] = commit(ksrc, "foo: fix overflow (vendor backport)")
 kb = os.path.join(ROOT, "kbuild")
 write(f"{kb}/drivers/foo/.foo.o.cmd",
       "source_drivers/foo/foo.o := drivers/foo/foo.c\n\ndeps_drivers/foo/foo.o := \\\n"
@@ -218,7 +227,7 @@ record("CVE-2026-7001", [f"https://git.kernel.org/stable/c/{S['k1']}"],
        ["drivers/foo/foo.c"])
 record("CVE-2026-7002", ["https://git.kernel.org/stable/c/" + "1" * 40],
        ["drivers/bar/bar.c", "include/linux/foo.h"])
-record("CVE-2026-7003", ["https://git.kernel.org/stable/c/" + "2" * 40],
+record("CVE-2026-7003", [f"https://git.kernel.org/stable/c/{S['k2']}"],
        ["drivers/foo/foo.c"])
 record("CVE-2026-7004", ["https://git.kernel.org/stable/c/" + "3" * 40],
        ["drivers/baz/baz.c"])

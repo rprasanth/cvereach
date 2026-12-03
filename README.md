@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.3.1
+Version 0.3.2
 
 Does a CVE reach your build?
 
@@ -77,7 +77,12 @@ Kernel recipes use the files the kernel CNA lists in each CVE record and the
 kbuild `.o.cmd` files of the kernel build, so no debug info and no kernel
 repository are needed. If a fix commit the record links to is in the git
 history of your kernel source (the build directory's `source` link, or
-`--kernel-source`), the CVE is `FIXED`. This works for vendor kernels (linux-fslc, linux-imx,
+`--kernel-source`), the CVE is `FIXED`. Yocto and devtool often give a
+shallow clone (a few commits): the tool says so and skips this check. With
+`--kernel-backports` it instead reverse-applies each fix patch to your kernel
+source, which also finds vendor backports with other commit ids; it needs a
+kernel repository with the fixes (`--repo linux=PATH`, else it clones
+torvalds/linux once, blobless). This works for vendor kernels (linux-fslc, linux-imx,
 ...) too. `--compare` also runs the fix-commit method on the same kernel
 CVEs and counts how often the two agree: the kernel is the benchmark for the
 fix-commit method used for all other recipes.
@@ -139,6 +144,10 @@ check" and leaves the decision to you (here it is needed too).
   backport with different context is reported as not applied.
 
 ## Changes
+
+0.3.2
+- Kernel: a shallow source clone is reported, not taken as full history
+- Kernel: `--kernel-backports` finds fixes applied as patches
 
 0.3.1 (after the first real image scan)
 - glibc: gconv modules (packaged by glibc-locale) are checked; test files
