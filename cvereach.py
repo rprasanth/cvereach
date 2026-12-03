@@ -31,7 +31,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -999,9 +999,8 @@ def ensure_repo(url, cache, fetch):
             run(["git", "-C", path, "fetch", "-q", "origin"], check=False)
         return path
     os.makedirs(cache, exist_ok=True)
-    print(f"   cloning {url} (blobless, once) ...", flush=True)
-    r = run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", url, path],
-            check=False)
+    print(f"   cloning {url} into {path} (blobless, once) ...", flush=True)
+    r = subprocess.run(["git", "clone", "--filter=blob:none", "--no-checkout", url, path])
     return path if r.returncode == 0 else None
 
 
@@ -1058,6 +1057,12 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
         url = repos.get(pn) or repos.get("linux")
         krepo = url if url and os.path.isdir(url) else (
             ensure_repo(url, a.repos_dir, not a.no_fetch) if url else None)
+        if not krepo:
+            print(f"   kernel repository {url} not available: backport check and "
+                  "--compare skipped", flush=True)
+        elif a.kernel_backports and not ktree:
+            print("   no kernel source tree found: backport check skipped, "
+                  "add --kernel-source", flush=True)
     res, agree = [], {}
     for c in cves:
         r = analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True,
@@ -1138,6 +1143,9 @@ def scan_main(argv):
     repos = dict(REPOS)
     for item in a.repo:
         k, _, v = item.partition("=")
+        v = os.path.expanduser(v)
+        if not os.path.isdir(v) and not re.match(r"^(https?|git|ssh|file)://|^[^/\s]+@[^:\s]+:", v):
+            sys.exit(f"error: --repo {k}={v}: not a directory or a git URL")
         repos[k] = v
     with open(a.report) as f:
         rep = json.load(f)

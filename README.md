@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.3.2
+Version 0.3.3
 
 Does a CVE reach your build?
 
@@ -144,6 +144,10 @@ check" and leaves the decision to you (here it is needed too).
   backport with different context is reported as not applied.
 
 ## Changes
+
+0.3.3
+- `--repo` values that are neither a directory nor a git URL are rejected
+- Clone progress is shown; a missing kernel repository is reported
 
 0.3.2
 - Kernel: a shallow source clone is reported, not taken as full history
