@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.7.1
+Version 0.7.2
 
 Does a CVE reach your build?
 
@@ -212,6 +212,11 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.7.2
+- A CVE whose record names only build files (Kconfig, Makefile) is not
+  affected when nothing in that directory is compiled (found comparing with
+  OE-core's improve_kernel_cve_report.py on a vendor kernel)
 
 0.7.1
 - Kernel: always print where the fixes of the AFFECTED CVEs are (newer

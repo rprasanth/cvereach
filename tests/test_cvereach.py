@@ -171,6 +171,16 @@ class Decide(unittest.TestCase):
         r = c.decide({"verdict": "REVIEW"}, ["b.h"], self.comp({"x/a.c"}), None, None, "fix")
         self.assertEqual(r["verdict"], "REVIEW")  # headers not fully listed, no source
 
+    def test_build_files_only(self):
+        comp = c.Compiled({"drivers/foo/foo.c"}, "kbuild", True)
+        r = c.decide({"verdict": "REVIEW"}, ["arch/arm/mach-mvebu/Kconfig"], comp, None, None,
+                     "the CVE record names")
+        self.assertEqual(r["verdict"], "NOT_AFFECTED")
+        r = c.decide({"verdict": "REVIEW"}, ["drivers/foo/Kconfig"], comp, None, None,
+                     "the CVE record names")
+        self.assertEqual(r["verdict"], "REVIEW")
+        self.assertIn("configuration change", r["why"])
+
     def test_not_shipped_binary(self):
         comp = self.comp({"x/a.c"}, {"x/a.c": {"/usr/bin/tool"}})
         ship = c.Ship({"foo-bin": ("foo-bin", ["/usr/bin/tool"])}, {"libfoo1"}, False, "m")

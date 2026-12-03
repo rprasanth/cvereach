@@ -32,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -728,7 +728,22 @@ def decide(res, files, compiled, src, ship, origin):
     """Verdict from the files a fix changes (or the record names)."""
     rel = [f for f in files if is_relevant(f)]
     if not rel:
-        res["why"] = f"{origin} names no source files"
+        # only build files (Kconfig, Makefile): with a complete kbuild list,
+        # a directory where nothing is compiled is not part of this build
+        dirs = sorted({os.path.dirname(f) for f in files
+                       if os.path.basename(f).startswith(("Kconfig", "Makefile", "Kbuild"))})
+        if dirs and compiled.complete_headers:
+            built = [d for d in dirs if any(("/" + d + "/") in ("/" + x) for x in compiled.files)]
+            if not built:
+                res["verdict"] = "NOT_AFFECTED"
+                res["why"] = (f"{origin} only {short_list(files)}: nothing in "
+                              f"{short_list([d + '/' for d in dirs])} is compiled")
+                return res
+            res["why"] = (f"{origin} only build files ({short_list(files)}), and "
+                          f"{short_list([d + '/' for d in built])} is compiled: "
+                          "check the configuration change")
+            return res
+        res["why"] = f"{origin} no source code files ({short_list(files)})"
         return res
     st = {f: file_status(f, compiled, src, ship) for f in rel}
     used = [f for f in rel if st[f][0] == "used"]
