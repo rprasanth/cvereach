@@ -34,7 +34,37 @@ an `openvex-file` annotation database), and Yocto `CVE_STATUS` lines.
 
 Python 3.8+, git, patch, zstd (for Yocto debug sources). No pip packages.
 
-## Usage
+## Scan a whole image
+
+After building an image with the `core/yocto/sbom-cve-check` fragment:
+
+```
+cvereach.py scan --report tmp/deploy/images/MACHINE/IMAGE.sbom-cve-check.yocto.json \
+                 --tmpdir tmp --include-kernel
+```
+
+For every recipe with Unpatched CVEs it finds the recipe WORKDIR, reads what
+was compiled (kbuild `.o.cmd` files if the recipe uses kbuild, else Yocto's
+debug sources), finds the patched source to detect backports, clones the
+upstream repository once (blobless) and checks each CVE. CVE records are read
+from the databases sbom-cve-check already downloaded
+(`tmp/deploy/sbom-cve-check/databases/{cvelist,nvd-fkie}`).
+
+Outputs in `cvereach-out/`: `summary.txt` (one line per recipe),
+`results.json` (every CVE with its evidence), `openvex.json` (all statements),
+`cve-status/<recipe>.inc` (CVE_STATUS lines for NOT_AFFECTED and FIXED).
+
+Kernel recipes use the files the kernel CNA lists in each CVE record and the
+kbuild `.o.cmd` files of the kernel build, so no debug info and no kernel
+repository are needed. This works for vendor kernels (linux-fslc, linux-imx,
+...) too. `--compare` also runs the fix-commit method on the same kernel
+CVEs and counts how often the two agree: the kernel is the benchmark for the
+fix-commit method used for all other recipes.
+
+Recipes without a known upstream repository are listed as skipped; add one
+with `--repo NAME=URL_OR_PATH`.
+
+## Usage (one recipe)
 
 ```
 cvereach.py --repo UPSTREAM_GIT  <compiled-files source>  [options]  CVE-ID...
