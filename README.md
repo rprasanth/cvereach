@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.3.4
+Version 0.4
 
 Does a CVE reach your build?
 
@@ -67,9 +67,22 @@ the recipe's pkgdata, to see what reaches the device:
 - a header that debug info does not list: `NOT_AFFECTED` if no compiled file
   includes it in your source tree
 
-Outputs in `cvereach-out/`: `summary.txt` (one line per recipe),
-`results.json` (every CVE with its evidence), `openvex.json` (all statements),
-`cve-status/<recipe>.inc` (CVE_STATUS lines for NOT_AFFECTED and FIXED).
+Outputs in `cvereach-out/`:
+
+| File | Format | For |
+|------|--------|-----|
+| `report.html` | readable report grouped by action, with evidence | customers, managers, auditors |
+| `openvex.json` | OpenVEX | sbom-cve-check (as an annotation database), other scanners |
+| `csaf-vex.json` | CSAF 2.0, `csaf_vex` profile | CRA / IEC 62443 documentation, PSIRT tools |
+| `cyclonedx-vex.json` | CycloneDX 1.6 with vulnerability analysis | CycloneDX tools such as Dependency-Track |
+| `cve-report.yocto.json` | the input report in Yocto cve-check JSON, with each verdict applied | Yocto tooling that reads that format |
+| `cve-status/<recipe>.inc` | Yocto `CVE_STATUS` lines (NOT_AFFECTED and FIXED) | recipes and layers |
+| `results.json`, `summary.txt` | every CVE with its evidence; one line per recipe | scripts, quick look |
+
+The SBOM itself (SPDX 3.0) comes from Yocto. To get the verdicts into an
+SPDX 3.0 document, give `openvex.json` to sbom-cve-check, which exports
+SPDX 3.0. Use `--publisher-url` to set the CSAF publisher namespace (your
+company or project URL).
 Verdicts that depend on what one image installs go only to `openvex.json`,
 not to `CVE_STATUS`, because a recipe is shared by all your images.
 
@@ -144,6 +157,11 @@ check" and leaves the decision to you (here it is needed too).
   backport with different context is reported as not applied.
 
 ## Changes
+
+0.4
+- New outputs: HTML report, CSAF 2.0 VEX, CycloneDX 1.6 VEX, and the input
+  report in Yocto cve-check JSON with each verdict applied
+- Kernel results keep the fix commits the CVE record names
 
 0.3.4
 - `--kernel-backports` downloads fixes in parallel (`--jobs`, default 8)

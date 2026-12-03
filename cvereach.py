@@ -32,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.3.4"
+VERSION = "0.4"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -754,6 +754,8 @@ def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
             res.update(verdict="FIXED", method="record",
                        why=f"fix {fixed[:12]} from the CVE record is in the history of {kgit.path}")
             return res
+        res["fix_refs"] = list(dict.fromkeys(
+            s[:12] for u in record_urls(recs) for rx in SHA_IN_URL for s in rx.findall(u)))
         files = record_program_files(recs)
         if files:
             res["method"] = "record"
@@ -885,6 +887,242 @@ def cve_status_lines(results):
         elif r["verdict"] == "FIXED":
             out.append(f'CVE_STATUS[{r["cve"]}] = "backported-patch: {why}"')
     return out
+
+
+# ---------------------------------------------------------------- more formats
+
+def has_fix(r):
+    return bool(r.get("fixes") or r.get("fix_refs"))
+
+
+def report_issues(rep):
+    """(recipe, CVE) -> issue entry of the sbom-cve-check Yocto report."""
+    return {(p.get("name"), i.get("id")): i
+            for p in rep.get("package", []) for i in p.get("issue", [])}
+
+
+def cvss(issue):
+    for k in ("scorev4", "scorev3", "scorev2"):
+        try:
+            v = float((issue or {}).get(k))
+        except (TypeError, ValueError):
+            continue
+        if v > 0:
+            return v
+    return None
+
+
+# Yocto cve-check statuses (CVE_STATUS details mapped as Yocto maps them)
+YOCTO_STATUS = {"NOT_AFFECTED": ("Ignored", "not-applicable-config"),
+                "FIXED": ("Patched", "backported-patch"),
+                "REVIEW": ("Unpatched", "vulnerable-investigating")}
+
+
+def yocto_report(rep, results):
+    """The input report with each verdict applied, in Yocto's cve-check
+    JSON format, for tools that read that format."""
+    out = json.loads(json.dumps(rep))
+    by = {(r["package"], r["cve"]): r for r in results}
+    for p in out.get("package", []):
+        for i in p.get("issue", []):
+            r = by.get((p.get("name"), i.get("id")))
+            if not r:
+                continue
+            if r["verdict"] in YOCTO_STATUS:
+                i["status"], i["detail"] = YOCTO_STATUS[r["verdict"]]
+            i["description"] = f"cvereach {r['verdict']}: {r['why']}"
+    return out
+
+
+CPE_PART = re.compile(r"^(\*|-|([A-Za-z0-9._-]|\\[^A-Za-z0-9])+)$")
+
+
+def valid_cpe(cpe):
+    """A CPE 2.3 formatted string whose characters CSAF accepts (for
+    example '+' must be escaped)."""
+    parts = (cpe or "").split(":")
+    return (len(parts) == 13 and parts[:2] == ["cpe", "2.3"] and parts[2] in "aho*-"
+            and all(CPE_PART.match(x) for x in parts[3:]))
+
+
+def fix_text(r):
+    shas = [f["sha"] for f in r.get("fixes", [])] or r.get("fix_refs", [])
+    return "backport upstream fix " + ", ".join(shas[:4]) if shas else ""
+
+
+def csaf_vex(results, products, author, namespace):
+    """CSAF 2.0 document, profile csaf_vex (OASIS CSAF 2.0, section 4.5)."""
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pid = {pn: "CSAFPID-" + re.sub(r"[^A-Za-z0-9._-]", "-", pn) for pn in products}
+    names = []
+    for pn, (ver, cpe) in sorted(products.items()):
+        e = {"product_id": pid[pn], "name": f"{pn} {ver}".strip()}
+        if valid_cpe(cpe):
+            e["product_identification_helper"] = {"cpe": cpe}
+        names.append(e)
+    status = {"FIXED": "fixed", "NOT_AFFECTED": "known_not_affected",
+              "AFFECTED": "known_affected", "REVIEW": "under_investigation"}
+    vulns = {}
+    for r in results:
+        v = vulns.setdefault(r["cve"], {"cve": r["cve"], "notes": [], "product_status": {},
+                                        "flags": [], "threats": [], "remediations": []})
+        p = pid[r["package"]]
+        v["product_status"].setdefault(status[r["verdict"]], []).append(p)
+        v["notes"].append({"category": "details", "title": f"Analysis for {r['package']}",
+                           "text": r["why"]})
+        if r["verdict"] == "NOT_AFFECTED":
+            v["flags"].append({"label": r.get("justification", "vulnerable_code_not_present"),
+                               "product_ids": [p]})
+            v["threats"].append({"category": "impact", "details": r["why"], "product_ids": [p]})
+        elif r["verdict"] == "AFFECTED":
+            v["remediations"].append(
+                {"category": "vendor_fix", "details": fix_text(r), "product_ids": [p]}
+                if has_fix(r) else
+                {"category": "none_available", "details": "No upstream fix found yet",
+                 "product_ids": [p]})
+    for v in vulns.values():
+        for k in ("flags", "threats", "remediations"):
+            if not v[k]:
+                del v[k]
+    return {
+        "document": {
+            "category": "csaf_vex",
+            "csaf_version": "2.0",
+            "title": "Vulnerability status of the image components",
+            "publisher": {"category": "vendor", "name": author, "namespace": namespace},
+            "notes": [{"category": "summary", "title": "How this was made",
+                       "text": "Generated by cvereach: each CVE was checked against the files "
+                               "the build compiled, the packages the image installs and the "
+                               "patched sources."}],
+            "tracking": {"id": "cvereach-" + now.replace(":", "").replace("-", ""),
+                         "status": "final", "version": "1",
+                         "initial_release_date": now, "current_release_date": now,
+                         "revision_history": [{"date": now, "number": "1",
+                                               "summary": "Initial version"}],
+                         "generator": {"date": now,
+                                       "engine": {"name": "cvereach", "version": VERSION}}},
+        },
+        "product_tree": {"full_product_names": names},
+        "vulnerabilities": [vulns[c] for c in sorted(vulns)],
+    }
+
+
+CDX_STATE = {"FIXED": "resolved", "NOT_AFFECTED": "not_affected",
+             "AFFECTED": "exploitable", "REVIEW": "in_triage"}
+
+
+def cyclonedx_vex(results, products):
+    """CycloneDX 1.6 BOM with the components that have CVEs and one
+    vulnerability entry with its analysis per component and CVE."""
+    import uuid
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    comps, ref = [], {}
+    for pn, (ver, cpe) in sorted(products.items()):
+        ref[pn] = f"{pn}@{ver}" if ver else pn
+        kind = ("operating-system" if pn.startswith("linux-") else
+                "firmware" if pn.startswith("u-boot") else "application")
+        c = {"type": kind, "bom-ref": ref[pn], "name": pn}
+        if ver:
+            c["version"] = ver
+        if cpe and cpe.startswith("cpe:2.3:"):
+            c["cpe"] = cpe
+        comps.append(c)
+    vulns = []
+    for r in results:
+        an = {"state": CDX_STATE[r["verdict"]], "detail": r["why"]}
+        if r["verdict"] == "NOT_AFFECTED":
+            an["justification"] = "code_not_present"
+        elif r["verdict"] == "AFFECTED" and has_fix(r):
+            an["response"] = ["update"]
+        vulns.append({"bom-ref": f"{r['cve']}@{r['package']}", "id": r["cve"],
+                      "source": {"name": "NVD",
+                                 "url": f"https://nvd.nist.gov/vuln/detail/{r['cve']}"},
+                      "analysis": an, "affects": [{"ref": ref[r["package"]]}]})
+    return {"bomFormat": "CycloneDX", "specVersion": "1.6",
+            "serialNumber": f"urn:uuid:{uuid.uuid4()}", "version": 1,
+            "metadata": {"timestamp": now,
+                         "tools": {"components": [{"type": "application", "name": "cvereach",
+                                                   "version": VERSION}]}},
+            "components": comps, "vulnerabilities": vulns}
+
+
+HTML_STYLE = """
+body{font:14px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:1100px;padding:0 1rem;color:#1d1d1f}
+h1{font-size:1.5rem;margin-bottom:.2rem}h2{font-size:1.15rem;margin-top:2rem}
+.sub{color:#666;margin-top:0}.cards{display:flex;gap:1rem;flex-wrap:wrap;margin:1rem 0}
+.card{border:1px solid #ddd;border-radius:8px;padding:.7rem 1rem;min-width:9rem}
+.card b{display:block;font-size:1.6rem}.ok b{color:#1a7f37}.bad b{color:#b42318}.rev b{color:#9a6700}
+table{border-collapse:collapse;width:100%;margin:.5rem 0}th,td{text-align:left;padding:.35rem .5rem;
+border-bottom:1px solid #eee;vertical-align:top}th{background:#f6f6f6;font-weight:600}
+td.why{font-size:12.5px;color:#333;word-break:break-word}input{padding:.4rem .6rem;width:20rem;
+border:1px solid #ccc;border-radius:6px}details{margin:.5rem 0}summary{cursor:pointer;font-weight:600}
+a{color:#0b57d0;text-decoration:none}td:first-child{white-space:nowrap}
+"""
+
+
+def html_report(results, rows, issues, image):
+    import html as H
+    e = H.escape
+    total = len(results)
+    no_action = [r for r in results if r["verdict"] in ("NOT_AFFECTED", "FIXED")]
+    backport = [r for r in results if r["verdict"] == "AFFECTED" and has_fix(r)]
+    nofix = [r for r in results if r["verdict"] == "AFFECTED" and not has_fix(r)]
+    review = [r for r in results if r["verdict"] == "REVIEW"]
+
+    def score(r):
+        return cvss(issues.get((r["package"], r["cve"])))
+
+    def table(rs):
+        show_score = any(score(r) is not None for r in rs)
+        rs = sorted(rs, key=lambda r: (-(score(r) or 0), r["package"], r["cve"]))
+        out = ["<table><tr><th>CVE</th><th>Recipe</th>"
+               + ("<th>CVSS</th>" if show_score else "") + "<th>Evidence</th></tr>"]
+        for r in rs:
+            s = score(r)
+            out.append(
+                f"<tr><td><a href='https://www.cve.org/CVERecord?id={e(r['cve'])}'>"
+                f"{e(r['cve'])}</a></td><td>{e(r['package'])}</td>"
+                + (f"<td>{s if s is not None else ''}</td>" if show_score else "")
+                + f"<td class='why'>{e(r['why'])}</td></tr>")
+        return "\n".join(out) + "</table>"
+
+    def section(title, rs, note, open_=True):
+        if not rs:
+            return ""
+        return (f"<details{' open' if open_ else ''}><summary>{e(title)} ({len(rs)})</summary>"
+                f"<p>{e(note)}</p>{table(rs)}</details>")
+
+    pct = 100 * len(no_action) // total if total else 0
+    recipe_rows = "".join(f"<tr><td>{e(r[0])}</td><td>{r[1]}</td><td>{e(r[2])}</td></tr>"
+                          for r in rows)
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>CVE report: {e(image)}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>{HTML_STYLE}</style></head>
+<body><h1>Which CVEs reach this image</h1>
+<p class="sub">{e(image)} &middot; cvereach {VERSION} &middot; {now}</p>
+<div class="cards">
+<div class="card"><b>{total}</b>CVEs reported</div>
+<div class="card ok"><b>{len(no_action)}</b>need no action ({pct}%)</div>
+<div class="card bad"><b>{len(backport)}</b>to backport</div>
+<div class="card bad"><b>{len(nofix)}</b>no fix yet</div>
+<div class="card rev"><b>{len(review)}</b>to review</div>
+</div>
+<p><input id="q" placeholder="Filter by CVE, recipe or file" oninput="f(this.value)"></p>
+{section("Backport these", backport, "The vulnerable code is compiled and shipped in the image, "
+         "and an upstream fix exists.")}
+{section("No upstream fix yet", nofix, "The vulnerable code is compiled and shipped, but no fix "
+         "was found upstream: mitigate, or follow the issue.")}
+{section("Review by hand", review, "The data was not conclusive.")}
+{section("No action needed", no_action, "Not compiled, not installed in the image, or the fix "
+         "is already applied. The evidence is in each row.", open_=False)}
+<h2>Per recipe</h2><table><tr><th>Recipe</th><th>CVEs</th><th>Result</th></tr>{recipe_rows}</table>
+<script>
+function f(q){{q=q.toLowerCase();document.querySelectorAll('tr').forEach(function(t){{
+if(t.querySelector('th'))return;t.style.display=t.textContent.toLowerCase().indexOf(q)<0?'none':'';}});
+if(q)document.querySelectorAll('details').forEach(function(d){{d.open=true;}});}}
+</script></body></html>
+"""
 
 
 def cves_from_yocto_report(path, package):
@@ -1019,6 +1257,7 @@ def write_recipe(a, pn, p, res, results, statements, default_cpe):
         with open(os.path.join(a.out, "cve-status", pn + ".inc"), "w") as f:
             f.write("\n".join(lines) + "\n")
     cpe = (p.get("cpes") or [default_cpe])[0]
+    a.products[pn] = (p.get("version", ""), cpe)
     statements += openvex(res, cpe, a.author)["statements"]
 
 
@@ -1144,7 +1383,9 @@ def scan_main(argv):
                     "(clones torvalds/linux unless --repo linux=PATH)")
     ap.add_argument("--no-fetch", action="store_true", help="do not update the repositories")
     ap.add_argument("--out", default="cvereach-out", help="output directory")
-    ap.add_argument("--author", default="cvereach", help="author for OpenVEX")
+    ap.add_argument("--author", default="cvereach", help="author for OpenVEX and CSAF")
+    ap.add_argument("--publisher-url", default="urn:cvereach:publisher",
+                    help="CSAF publisher namespace, e.g. your company or GitHub URL")
     a = ap.parse_args(argv)
 
     dbroot = os.path.join(a.tmpdir, "deploy", "sbom-cve-check", "databases")
@@ -1170,6 +1411,7 @@ def scan_main(argv):
         repos[k] = v
     with open(a.report) as f:
         rep = json.load(f)
+    a.products = {}
     os.makedirs(os.path.join(a.out, "cve-status"), exist_ok=True)
 
     rows, results, statements = [], [], []
@@ -1253,8 +1495,20 @@ def scan_main(argv):
                      "need no action: not affected or already fixed")
     with open(os.path.join(a.out, "summary.txt"), "w") as f:
         f.write("\n".join(table) + "\n")
+    image = re.sub(r"\.sbom-cve-check\.yocto\.json$", "", os.path.basename(a.report))
+    outputs = {
+        "cve-report.yocto.json": yocto_report(rep, results),
+        "csaf-vex.json": csaf_vex(results, a.products, a.author, a.publisher_url),
+        "cyclonedx-vex.json": cyclonedx_vex(results, a.products),
+    }
+    for name, data in outputs.items():
+        with open(os.path.join(a.out, name), "w") as f:
+            json.dump(data, f, indent=2)
+    with open(os.path.join(a.out, "report.html"), "w") as f:
+        f.write(html_report(results, rows, report_issues(rep), image))
     print("\n" + "\n".join(table))
-    print(f"\nwritten to {a.out}/: summary.txt, results.json, openvex.json, cve-status/*.inc")
+    print(f"\nwritten to {a.out}/: report.html, summary.txt, results.json, openvex.json, "
+          "csaf-vex.json, cyclonedx-vex.json, cve-report.yocto.json, cve-status/*.inc")
 
 
 def main():
