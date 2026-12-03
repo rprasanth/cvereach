@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.7
+Version 0.7.1
 
 Does a CVE reach your build?
 
@@ -184,6 +184,10 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.7.1
+- Kernel: always print where the fixes of the AFFECTED CVEs are (newer
+  stable release, later mainline only, or no version data)
 
 0.7
 - Kernel: says which newer stable release has each fix ("fixed in 7.2.18")

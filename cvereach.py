@@ -32,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.7"
+VERSION = "0.7.1"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -1585,11 +1585,11 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
                 r["fixed_in"] = mainline
                 r["why"] += f"; fixed in mainline {mainline}, not in {branch}.y yet"
                 later += r["verdict"] == "AFFECTED"
-        if newer:
-            top = max(newer, key=vtuple)
-            print(f"   {len(newer)} AFFECTED CVE{'s are' if len(newer) > 1 else ' is'} fixed in "
-                  f"a newer {branch}.y release (all by {top}): update {pn}; {later} "
-                  "fixed only in a later mainline release", flush=True)
+        affected = sum(1 for c in cves if first[c]["verdict"] == "AFFECTED")
+        top = f" (all by {max(newer, key=vtuple)}: update {pn})" if newer else ""
+        print(f"   AFFECTED by where the fix is: {len(newer)} in a newer {branch}.y release{top}, "
+              f"{later} only in a later mainline release, {affected - len(newer) - later} "
+              "with no fixed version in the record", flush=True)
     for c in cves:
         r = first[c]
         if a.compare and krepo and r.get("method") == "record" and r["verdict"] != "FIXED":
@@ -1611,7 +1611,8 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
         with open(os.path.join(a.out, "compare-" + pn + ".txt"), "w") as f:
             f.write("\n".join(lines) + "\n")
         print("\n".join(lines))
-    extra = f" ({len(newer)} AFFECTED fixed in a newer {branch}.y release)" if newer else ""
+    extra = (f" (AFFECTED: {len(newer)} fixed in a newer {branch}.y, {later} only in mainline)"
+             if kver else "")
     return (pn, len(cves), count(res) + extra)
 
 
