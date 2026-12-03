@@ -103,6 +103,9 @@ class Parsers(unittest.TestCase):
         self.assertEqual(ks.binary("kernel/fork.o"), ("kernel image", True))
         self.assertEqual(ks.binary("scripts/dtc/dtc.o")[1], False)
         self.assertIsNone(c.KernelShip(self.d, {}, None, "m").binary("drivers/m/m.o"))
+        dbg = c.KernelShip(self.d, {"kernel-dbg": ("kernel-dbg", [
+            "/lib/modules/7.2/kernel/drivers/m/.debug/m.ko"])}, set(), "m")
+        self.assertEqual(dbg.ko_pkg, {})
         uboot = c.KernelShip(self.d, {}, None, "", image="boot loader image")
         self.assertEqual(uboot.binary("tools/mkimage.o"), ("host tool", False))
         self.assertEqual(uboot.binary("net/tcp.o"), ("boot loader image", True))
@@ -130,6 +133,30 @@ class Kernel(unittest.TestCase):
             f.write("# SPDX\nVERSION = 7\nPATCHLEVEL = 2\nSUBLEVEL = 15\n")
         self.assertEqual(c.kernel_base_tag(d, ""), "v7.2")
         self.assertEqual(c.kernel_base_tag("/nonexistent", "6.12.27+git"), "v6.12")
+        self.assertEqual(c.kernel_version(d, ""), (7, 2, 15))
+        rec = [{"containers": {"cna": {"affected": [{"versions": [
+            {"version": "7.2", "status": "affected"},
+            {"version": "7.2.18", "lessThanOrEqual": "7.2.*", "status": "unaffected"},
+            {"version": "7.3", "lessThanOrEqual": "*", "status": "unaffected",
+             "versionType": "original_commit_for_fix"}]}]}}}]
+        self.assertEqual(c.kernel_fixed_in(rec, 7, 2), ("7.2.18", "7.3"))
+        self.assertEqual(c.kernel_fixed_in(rec, 6, 6), (None, "7.3"))
+
+
+class DebugInfo(unittest.TestCase):
+    def test_only_executables_and_libraries(self):
+        wd = tempfile.mkdtemp()
+        def elf(rel, etype):
+            p = os.path.join(wd, "packages-split", rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(b"\x7fELF\x01\x01" + b"\0" * 10 + bytes([etype, 0]) + b"\0" * 40)
+        elf("libc6/usr/lib/libc.so.6", 3)
+        elf("libc6/usr/bin/nodebug", 2)
+        elf("libc6/usr/lib/Scrt1.o", 1)
+        elf("libc6-dev/usr/lib/crt1.o", 1)
+        comp = c.Compiled({"a.c"}, "t", False, {"a.c": {"/usr/lib/libc.so.6"}})
+        self.assertEqual(c.elf_without_debug(wd, comp), ["/usr/bin/nodebug"])
 
 
 class Decide(unittest.TestCase):
@@ -251,7 +278,7 @@ class EndToEnd(unittest.TestCase):
             "CVE-2026-7003": "FIXED",         # kernel: vendor backport
             "CVE-2026-7004": "AFFECTED",      # kernel module in the image
             "CVE-2026-7005": "NOT_AFFECTED",  # kernel module not in the image
-            "CVE-2026-7006": "AFFECTED",      # kernel module in the image
+            "CVE-2026-7006": "FIXED",         # kernel: fixed in 7.2.10, kernel is 7.2.15
             "CVE-2026-7007": "NOT_AFFECTED",  # host tool
         }
         got = {k: self.v[k]["verdict"] for k in expect if k in self.v}
@@ -264,6 +291,17 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(self.v["CVE-2026-5004"].get("image_specific"))
         self.assertIn("mainline v7.2", self.v["CVE-2026-7001"]["why"])
         self.assertIn("applied in", self.v["CVE-2026-7003"]["why"])
+        self.assertIn("fixed in 7.2.20", self.v["CVE-2026-7004"]["why"])
+
+    def test_spotcheck(self):
+        t = self.root
+        r = subprocess.run([sys.executable, os.path.join(os.path.dirname(HERE), "spotcheck.py"),
+                            "--out", self.out, "--tmpdir", f"{t}/tmp", "--kernel-build",
+                            f"{t}/kbuild", "--linux-repo", f"{t}/kfull"],
+                           capture_output=True, text=True, cwd=t)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("0 failed", r.stdout)
+        self.assertNotIn("SKIP", r.stdout)
 
     def test_outputs(self):
         for name in ("report.html", "openvex.json", "csaf-vex.json", "cyclonedx-vex.json",

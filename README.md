@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.6
+Version 0.7
 
 Does a CVE reach your build?
 
@@ -158,6 +158,21 @@ check" and leaves the decision to you (here it is needed too).
 - Backport detection reverse-applies the upstream patch without fuzz; a
   backport with different context is reported as not applied.
 
+## Checking the verdicts
+
+`spotcheck.py` takes a random sample of verdicts and checks each one with
+other evidence than cvereach used: the `.o` files of the kernel build, the
+files in the image's rootfs, the object files of a recipe's build, git
+ancestry, and `git apply -R --check`:
+
+```
+spotcheck.py --out cvereach-out --tmpdir tmp --kernel-build $KB \
+             --linux-repo ~/.cache/cvereach/repos/linux --sample 20
+```
+
+The rootfs is in `tmp/work/MACHINE/IMAGE/*/rootfs` unless the build uses
+`rm_work`; without it, the image checks are skipped.
+
 ## Tests
 
 ```
@@ -169,6 +184,15 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.7
+- Kernel: says which newer stable release has each fix ("fixed in 7.2.18")
+  and how many AFFECTED a stable update would fix; a fix in a stable release
+  older than your kernel is `FIXED`
+- Debug-info check: only executables and shared libraries, not `.o` files
+  or -dev packages (glibc's crt files gave a false note)
+- Kernel module count no longer includes debug copies
+- `spotcheck.py`: check a sample of verdicts with independent evidence
 
 0.6
 - Kernel: a fix that mainline already had at the release your kernel is

@@ -32,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.6"
+VERSION = "0.7"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -302,7 +302,7 @@ class KernelShip:
         for _p, (name, files) in (pkgs or {}).items():
             for f in files:
                 m = re.search(r"/kernel/(.+\.ko)(\.(xz|gz|zst))?$", f)
-                if m:
+                if m and "/.debug/" not in f:
                     self.ko_pkg[m.group(1)] = name
 
     def any_in_image(self):
@@ -675,7 +675,7 @@ def file_status(f, compiled, src, ship):
         img = [x for x in inst if x[2]]
         if img:
             return "used", f"installed as {img[0][0]} ({img[0][1]})"
-        return "not-shipped", f"in package {inst[0][1]}, not in the image"
+        return "not-shipped", f"installed as {inst[0][0]} by {inst[0][1]}, not in the image"
     hits = compiled.matches(names[0])
     if not hits and src:
         t = src.map(f) or src.map(names[0])
@@ -788,6 +788,47 @@ def kernel_base_tag(ktree, version):
             return None
         found = {"VERSION": m.group(1), "PATCHLEVEL": m.group(2)}
     return f"v{found['VERSION']}.{found['PATCHLEVEL']}"
+
+
+def kernel_version(ktree, version):
+    """(major, minor, sublevel) of the kernel source, from its Makefile,
+    else from the recipe version."""
+    found = {}
+    try:
+        with open(os.path.join(ktree, "Makefile"), errors="replace") as f:
+            for line in f:
+                m = re.match(r"^(VERSION|PATCHLEVEL|SUBLEVEL)\s*=\s*(\d+)", line)
+                if m:
+                    found[m.group(1)] = int(m.group(2))
+                if len(found) == 3:
+                    break
+    except (OSError, TypeError):
+        pass
+    if len(found) == 3:
+        return (found["VERSION"], found["PATCHLEVEL"], found["SUBLEVEL"])
+    m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", version or "")
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else None
+
+
+def vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+
+
+def kernel_fixed_in(recs, major, minor):
+    """(stable release of this branch with the fix, mainline release with
+    the fix), from the kernel CNA record's version ranges."""
+    branch, stable, mainline = f"{major}.{minor}", None, None
+    for rec in recs:
+        for aff in rec.get("containers", {}).get("cna", {}).get("affected", []):
+            for v in aff.get("versions") or []:
+                if v.get("status") != "unaffected" or v.get("versionType") == "git":
+                    continue
+                ver, upto = str(v.get("version", "")), str(v.get("lessThanOrEqual", ""))
+                if upto == f"{branch}.*" and ver.startswith(branch + "."):
+                    stable = ver
+                elif upto == "*" and re.match(r"^\d+\.\d+", ver):
+                    mainline = ver
+    return stable, mainline
 
 
 def ensure_commit_graph(repo):
@@ -1344,7 +1385,7 @@ def elf_without_debug(wd, compiled):
         covered |= b
     missing = []
     for pkg in os.listdir(ps):
-        if pkg.endswith(("-dbg", "-src", "-staticdev", "-ptest")):
+        if pkg.endswith(("-dbg", "-src", "-staticdev", "-ptest", "-dev")):
             continue
         base = os.path.join(ps, pkg)
         for root, dirs, names in os.walk(base):
@@ -1355,9 +1396,13 @@ def elf_without_debug(wd, compiled):
                     continue
                 try:
                     with open(p, "rb") as f:
-                        if f.read(4) != b"\x7fELF":
-                            continue
+                        head = f.read(18)
                 except OSError:
+                    continue
+                if len(head) < 18 or head[:4] != b"\x7fELF":
+                    continue
+                # e_type: 2 executable, 3 shared object (skip .o files such as crt1.o)
+                if int.from_bytes(head[16:18], "little" if head[5] == 1 else "big") not in (2, 3):
                     continue
                 rel = "/" + os.path.relpath(p, base)
                 if rel not in covered:
@@ -1440,10 +1485,6 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
         return (pn, len(cves), "skipped: no kernel build with .o.cmd files, add --kernel-build")
     kship = KernelShip(bdir, recipe_packages(wd, a.tmpdir, pn), a.installed,
                        os.path.basename(a.manifest or ""))
-    print(f"   {len(kship.mod_of)} objects in {len(set(kship.mod_of.values()))} modules"
-          + ("" if a.installed is None else
-             f"; {sum(1 for n in kship.ko_pkg.values() if n in a.installed)} of "
-             f"{len(kship.ko_pkg)} packaged modules are in the image"), flush=True)
     kgit, ktree, hist = None, None, "no git history"
     for cand in ([a.kernel_source] if a.kernel_source else
                  [os.path.realpath(os.path.join(bdir, "source")), bdir]):
@@ -1463,6 +1504,10 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
             break
     print(f"== {pn} {p.get('version', '')}: {len(cves)} CVEs, "
           f"{len(compiled.files)} compiled files ({compiled.origin}); {hist}", flush=True)
+    print(f"   {len(kship.mod_of)} objects in {len(set(kship.mod_of.values()))} modules"
+          + ("" if a.installed is None else
+             f"; {sum(1 for n in kship.ko_pkg.values() if n in a.installed)} of "
+             f"{len(kship.ko_pkg)} packaged modules are in the image"), flush=True)
     krepo = None
     if a.compare or a.kernel_backports:
         url = repos.get(pn) or repos.get("linux")
@@ -1516,6 +1561,35 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
                     print(f"   {c}  FIXED: {first[c]['why']}", flush=True)
                 if done % 25 == 0 or done == len(todo):
                     print(f"   backport check: {done}/{len(todo)} done", flush=True)
+    # where is the fix? a newer stable release of this branch, or mainline only
+    kver = kernel_version(ktree, p.get("version"))
+    newer, later = [], 0
+    if kver:
+        branch = f"{kver[0]}.{kver[1]}"
+        for c in cves:
+            r = first[c]
+            if r["verdict"] not in ("AFFECTED", "REVIEW"):
+                continue
+            stable, mainline = kernel_fixed_in(cve_records(c, dbs), kver[0], kver[1])
+            if stable and vtuple(stable) <= kver:
+                first[c] = {"cve": c, "fixes": [], "related": [], "verdict": "FIXED",
+                            "method": "record", "fixed_version": True,
+                            "why": f"fixed in {stable} per the CVE record; this kernel is "
+                                   f"{'.'.join(map(str, kver))}"}
+            elif stable:
+                r["fixed_in"] = stable
+                r["why"] += f"; fixed in {stable}"
+                if r["verdict"] == "AFFECTED":
+                    newer.append(stable)
+            elif mainline:
+                r["fixed_in"] = mainline
+                r["why"] += f"; fixed in mainline {mainline}, not in {branch}.y yet"
+                later += r["verdict"] == "AFFECTED"
+        if newer:
+            top = max(newer, key=vtuple)
+            print(f"   {len(newer)} AFFECTED CVE{'s are' if len(newer) > 1 else ' is'} fixed in "
+                  f"a newer {branch}.y release (all by {top}): update {pn}; {later} "
+                  "fixed only in a later mainline release", flush=True)
     for c in cves:
         r = first[c]
         if a.compare and krepo and r.get("method") == "record" and r["verdict"] != "FIXED":
@@ -1537,7 +1611,8 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
         with open(os.path.join(a.out, "compare-" + pn + ".txt"), "w") as f:
             f.write("\n".join(lines) + "\n")
         print("\n".join(lines))
-    return (pn, len(cves), count(res))
+    extra = f" ({len(newer)} AFFECTED fixed in a newer {branch}.y release)" if newer else ""
+    return (pn, len(cves), count(res) + extra)
 
 
 def scan_main(argv):

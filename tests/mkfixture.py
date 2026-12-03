@@ -154,8 +154,13 @@ for pkg, path in (("libfoo", "usr/lib/libfoo.so.1"), ("libfoo-bin", "usr/bin/foo
     with open(f"{wd}/packages-split/{pkg}/{path}", "wb") as f:
         f.write(b"\x7fELF" + b"\0" * 60)
 
+# objects the libfoo build made (not extra.c)
+for o in ("src/parser.o", "src/net.o", "shell.o"):
+    write(f"{wd}/build/{o}", "")
+
 # barlib: built, not installed
 bwd = os.path.join(tmp, "work", "cortexa9", "barlib", "2.0")
+write(f"{bwd}/image/usr/lib/libbar.so.2", "x")
 write(f"{bwd}/pkgdata/runtime/barlib", 'FILES_INFO:barlib: {"/usr/lib/libbar.so.2": 1}\n')
 
 # u-boot-x: deployed, no package in the image
@@ -168,7 +173,7 @@ write(f"{uwd}/deploy-u-boot-x/u-boot.imx", "x")
 kfull = os.path.join(ROOT, "kfull")
 os.makedirs(kfull)
 git(kfull, "init", "-q", "-b", "main")
-write(f"{kfull}/Makefile", "VERSION = 7\nPATCHLEVEL = 2\n")
+write(f"{kfull}/Makefile", "VERSION = 7\nPATCHLEVEL = 2\nSUBLEVEL = 15\n")
 write(f"{kfull}/kernel/fork.c", lines("fork"))
 write(f"{kfull}/drivers/foo/foo.c", lines("foo"))
 write(f"{kfull}/include/linux/foo.h", lines("fooh"))
@@ -194,6 +199,8 @@ write(f"{kb}/drivers/baz/.baz.o.cmd", "source_drivers/baz/baz.o := drivers/baz/b
 write(f"{kb}/drivers/baz/baz.mod", "drivers/baz/baz.o\n")
 write(f"{kb}/scripts/dtc/.dtc.o.cmd", "source_scripts/dtc/dtc.o := scripts/dtc/dtc.c\n\n")
 os.symlink(ksrc, f"{kb}/source")
+for o in ("drivers/foo/foo.o", "drivers/bar/bar.o", "drivers/baz/baz.o", "scripts/dtc/dtc.o"):
+    write(f"{kb}/{o}", "")
 kwd = os.path.join(tmp, "work", "machine", "linux-test", "7.2")
 write(f"{kwd}/pkgdata/runtime/kernel-module-bar-7.2",
       'FILES_INFO:kernel-module-bar-7.2: {"/lib/modules/7.2/kernel/drivers/bar/bar.ko": 1}\n')
@@ -201,7 +208,10 @@ write(f"{kwd}/pkgdata/runtime/kernel-module-baz-7.2",
       'FILES_INFO:kernel-module-baz-7.2: {"/lib/modules/7.2/kernel/drivers/baz/baz.ko": 1}\n')
 os.makedirs(kwd, exist_ok=True)
 
-# image
+# image: rootfs and deploy
+rootfs = os.path.join(tmp, "work", "machine", "test-image", "1.0", "rootfs")
+write(f"{rootfs}/usr/lib/libfoo.so.1", "x")
+write(f"{rootfs}/lib/modules/7.2/kernel/drivers/baz/baz.ko", "x")
 img = os.path.join(tmp, "deploy", "images", "machine")
 os.makedirs(img)
 write(f"{img}/test-image-machine.rootfs-1.manifest",
@@ -225,16 +235,28 @@ write(f"{img}/test-image-machine.rootfs-1.sbom-cve-check.yocto.json", json.dumps
 db = os.path.join(tmp, "deploy", "sbom-cve-check", "databases", "cvelist", "cves", "2026")
 
 
-def record(cve, urls, files=None):
+def record(cve, urls, files=None, versions=None):
     aff = {"vendor": "x", "product": "y"}
     if files:
         aff["programFiles"] = files
+    if versions:
+        aff["versions"] = versions
     num = cve.split("-")[2]
     write(f"{db}/{num[:-3]}xxx/{cve}.json", json.dumps({"containers": {"cna": {
         "affected": [aff], "references": [{"url": u} for u in urls]}}}))
 
 
 GH = "https://github.com/foo/libfoo"
+
+
+def rng(stable, mainline):
+    """Kernel CNA version ranges: fixed in a 7.2.y release and in mainline."""
+    return [{"version": stable, "lessThanOrEqual": "7.2.*", "status": "unaffected",
+             "versionType": "semver"},
+            {"version": mainline, "lessThanOrEqual": "*", "status": "unaffected",
+             "versionType": "original_commit_for_fix"}]
+
+
 record("CVE-2026-5001", [f"{GH}/pull/12"])
 record("CVE-2026-5002", [f"{GH}/pull/20"])
 record("CVE-2026-5003", [f"{GH}/issues/30"])
@@ -255,10 +277,11 @@ record("CVE-2026-7002", ["https://git.kernel.org/stable/c/" + "1" * 40],
 record("CVE-2026-7003", [f"https://git.kernel.org/stable/c/{S['k2']}"],
        ["drivers/foo/foo.c"])
 record("CVE-2026-7004", ["https://git.kernel.org/stable/c/" + "3" * 40],
-       ["drivers/baz/baz.c"])
+       ["drivers/baz/baz.c"], rng("7.2.20", "7.3"))
 
 record("CVE-2026-7005", ["https://git.kernel.org/stable/c/" + "5" * 40], ["drivers/bar/bar.c"])
-record("CVE-2026-7006", ["https://git.kernel.org/stable/c/" + "6" * 40], ["drivers/baz/baz.c"])
+record("CVE-2026-7006", ["https://git.kernel.org/stable/c/" + "6" * 40], ["drivers/baz/baz.c"],
+       rng("7.2.10", "7.3"))
 record("CVE-2026-7007", ["https://git.kernel.org/stable/c/" + "7" * 40], ["scripts/dtc/dtc.c"])
 json.dump({k: v[:12] for k, v in S.items()}, open(os.path.join(ROOT, "shas.json"), "w"), indent=1)
 print("fixture in", ROOT)
