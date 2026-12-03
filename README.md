@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.3.3
+Version 0.3.4
 
 Does a CVE reach your build?
 
@@ -144,6 +144,10 @@ check" and leaves the decision to you (here it is needed too).
   backport with different context is reported as not applied.
 
 ## Changes
+
+0.3.4
+- `--kernel-backports` downloads fixes in parallel (`--jobs`, default 8)
+  and prints progress
 
 0.3.3
 - `--repo` values that are neither a directory nor a git URL are rejected

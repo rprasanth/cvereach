@@ -21,6 +21,7 @@ Yocto CVE_STATUS lines, each verdict with its evidence.
 """
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import glob
 import json
@@ -31,7 +32,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -1064,14 +1065,32 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
             print("   no kernel source tree found: backport check skipped, "
                   "add --kernel-source", flush=True)
     res, agree = [], {}
+    first = {c: analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True,
+                        kgit=kgit) for c in cves}
+    if a.kernel_backports and krepo and ktree:
+        todo = [c for c in cves if first[c]["verdict"] in ("AFFECTED", "REVIEW")]
+        print(f"   backport check: {len(todo)} CVEs against {ktree} (downloads each fix "
+              "once, several at a time; this takes a while)", flush=True)
+        done = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as pool:
+            futs = {pool.submit(kernel_patch_fixed, krepo, ktree, cve_records(c, dbs)): c
+                    for c in todo}
+            for fut in concurrent.futures.as_completed(futs):
+                c, done = futs[fut], done + 1
+                try:
+                    sha = fut.result()
+                except Exception as e:
+                    sha = None
+                    print(f"   {c}: backport check failed: {e}", flush=True)
+                if sha:
+                    first[c] = {"cve": c, "fixes": [], "related": [], "verdict": "FIXED",
+                                "method": "record",
+                                "why": f"fix {sha[:12]} from the CVE record is applied in {ktree}"}
+                    print(f"   {c}  FIXED: {first[c]['why']}", flush=True)
+                if done % 25 == 0 or done == len(todo):
+                    print(f"   backport check: {done}/{len(todo)} done", flush=True)
     for c in cves:
-        r = analyse(c, None, compiled, {}, dbs, None, kernel=True, record_files=True,
-                    kgit=kgit)
-        if a.kernel_backports and krepo and ktree and r["verdict"] in ("AFFECTED", "REVIEW"):
-            sha = kernel_patch_fixed(krepo, ktree, cve_records(c, dbs))
-            if sha:
-                r = {"cve": c, "fixes": [], "related": [], "verdict": "FIXED", "method": "record",
-                     "why": f"fix {sha[:12]} from the CVE record is applied in {ktree}"}
+        r = first[c]
         if a.compare and krepo and r.get("method") == "record" and r["verdict"] != "FIXED":
             try:
                 r2 = analyse(c, krepo, compiled, {}, dbs, None, kernel=True)
@@ -1118,6 +1137,8 @@ def scan_main(argv):
                     help="kernel: mark a CVE FIXED when the fix patch from its record is already "
                     "applied to the kernel source (needs a kernel repository: clones "
                     "torvalds/linux unless --repo linux=PATH)")
+    ap.add_argument("--jobs", type=int, default=8,
+                    help="parallel downloads for --kernel-backports (default 8)")
     ap.add_argument("--compare", action="store_true",
                     help="kernel: also run the fix-commit method and compare "
                     "(clones torvalds/linux unless --repo linux=PATH)")
