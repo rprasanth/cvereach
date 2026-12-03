@@ -10,6 +10,34 @@ vulnerable code is not built. sbom-cve-check (the Yocto default since 6.0)
 can drop CVEs whose files are not compiled, but only when the CVE record
 lists those files, which in practice means only Linux kernel CVEs.
 
+## Results on a real build
+
+Yocto `core-image-minimal` for i.MX6 (`imx6qdlsabresd`), linux-fslc 7.2.15.
+sbom-cve-check reported 1,891 Unpatched CVEs. cvereach found:
+
+| Verdict | CVEs |
+|---------|-----:|
+| Not affected: code not compiled, or not in the image | 1,344 |
+| Already fixed | 19 |
+| **Need no action** | **1,363 (72%)** |
+| Affected: backport or update | 444 |
+| Review by hand | 84 |
+
+- 1,324 kernel CVEs name only files this kernel configuration does not
+  compile.
+- 18 user-space CVEs are in code the image does not ship: libssl (only
+  libcrypto is installed), python3 and sqlite3 (not installed), a glibc
+  gconv module, and `xmlwf`.
+- 18 kernel CVEs were fixed in mainline before v7.2, though their records'
+  version data says otherwise (some were first released in Linux 6.1 and
+  6.2); one more fix was already applied.
+
+`spotcheck.py` confirmed 19 of 19 sampled verdicts with independent
+evidence: `.o` files in the kernel build, files in the image's rootfs,
+object files of the recipe builds, and git.
+
+## How it works
+
 cvereach finds the files from the fix itself:
 
 1. find the upstream fix commit(s) of the CVE: commits the CVE record links
@@ -201,7 +229,8 @@ the output formats.
 0.6
 - Kernel: a fix that mainline already had at the release your kernel is
   based on is `FIXED` (`fixed-version`); found on a real build, where
-  sbom-cve-check reported a 2016 fix (CVE-2021-20265) for a 7.2 kernel
+  sbom-cve-check reported years-old fixes (for example CVE-2021-20265) as
+  missing from a 7.2 kernel
 
 0.5 (accuracy)
 - Kernel: a file built into a module whose package is not in the image is
@@ -259,3 +288,18 @@ the output formats.
 - Backports of one fix to several branches count as one fix
 - Fixed: OpenSSL source tree not found; crash on commits without an author
   e-mail; CVE-2026-1234 also matching CVE-2026-12345
+
+## Related work
+
+- [sbom-cve-check](https://github.com/bootlin/sbom-cve-check) (Bootlin),
+  the Yocto CVE checker: cvereach reads its report and writes OpenVEX it
+  can read back.
+- `scripts/contrib/improve_kernel_cve_report.py` in OpenEmbedded-Core
+  (Daniel Turull, Ericsson) filters kernel CVEs by the files the CVE record
+  names and the compiled sources. cvereach uses the same idea for the
+  kernel and extends it to all recipes and to what the image installs.
+
+## Author
+
+Prasanth R, embedded Linux engineer. Written with help from Claude (AI);
+every version was run and checked on a real Yocto build.
