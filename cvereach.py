@@ -30,9 +30,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 
-VERSION = "0.7.2"
+VERSION = "0.8"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -1038,12 +1039,25 @@ VEX_STATUS = {"FIXED": "fixed", "NOT_AFFECTED": "not_affected",
               "AFFECTED": "affected", "REVIEW": "under_investigation"}
 
 
-def openvex(results, cpe, author):
+def vex_products(cpes, purl=None):
+    """OpenVEX products for one recipe. With a PURL, sbom-cve-check (with PURL
+    matching) gives the status to this recipe only, even when other recipes
+    share its CPE; older versions match the CPEs."""
+    cpes = [c for c in ([cpes] if isinstance(cpes, str) else cpes or []) if c]
+    if not purl:
+        return [{"@id": c, "identifiers": {"cpe23": c}} for c in cpes]
+    first = {"@id": purl, "identifiers": {"purl": purl}}
+    if cpes:
+        first["identifiers"]["cpe23"] = cpes[0]
+    return [first] + [{"identifiers": {"cpe23": c}} for c in cpes[1:]]
+
+
+def openvex(results, cpes, author, purl=None):
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    product = {"@id": cpe, "identifiers": {"cpe23": cpe}}
+    products = vex_products(cpes, purl)
     stmts = []
     for r in results:
-        s = {"vulnerability": {"name": r["cve"]}, "products": [product],
+        s = {"vulnerability": {"name": r["cve"]}, "products": products,
              "status": VEX_STATUS[r["verdict"]], "timestamp": now}
         if r["verdict"] == "NOT_AFFECTED":
             s["justification"] = r.get("justification", "vulnerable_code_not_present")
@@ -1142,10 +1156,15 @@ def csaf_vex(results, products, author, namespace):
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     pid = {pn: "CSAFPID-" + re.sub(r"[^A-Za-z0-9._-]", "-", pn) for pn in products}
     names = []
-    for pn, (ver, cpe) in sorted(products.items()):
+    for pn, (ver, cpe, purl) in sorted(products.items()):
         e = {"product_id": pid[pn], "name": f"{pn} {ver}".strip()}
+        helper = {}
         if valid_cpe(cpe):
-            e["product_identification_helper"] = {"cpe": cpe}
+            helper["cpe"] = cpe
+        if purl:
+            helper["purl"] = purl
+        if helper:
+            e["product_identification_helper"] = helper
         names.append(e)
     status = {"FIXED": "fixed", "NOT_AFFECTED": "known_not_affected",
               "AFFECTED": "known_affected", "REVIEW": "under_investigation"}
@@ -1204,7 +1223,7 @@ def cyclonedx_vex(results, products):
     import uuid
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     comps, ref = [], {}
-    for pn, (ver, cpe) in sorted(products.items()):
+    for pn, (ver, cpe, purl) in sorted(products.items()):
         ref[pn] = f"{pn}@{ver}" if ver else pn
         kind = ("operating-system" if pn.startswith("linux-") else
                 "firmware" if pn.startswith("u-boot") else "application")
@@ -1213,6 +1232,8 @@ def cyclonedx_vex(results, products):
             c["version"] = ver
         if cpe and cpe.startswith("cpe:2.3:"):
             c["cpe"] = cpe
+        if purl:
+            c["purl"] = purl
         comps.append(c)
     vulns = []
     for r in results:
@@ -1474,15 +1495,47 @@ def count(res):
     return ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
 
 
+def sbom_purls(path):
+    """Recipe name -> pkg:yocto PURLs found in the image SPDX SBOM. OE-core
+    writes pkg:yocto/LAYER/BPN@PV for every recipe (SPDX_PACKAGE_URLS)."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    found, todo = {}, [data]
+    while todo:
+        x = todo.pop()
+        if isinstance(x, dict):
+            todo.extend(x.values())
+        elif isinstance(x, list):
+            todo.extend(x)
+        elif isinstance(x, str) and x.startswith("pkg:yocto/"):
+            name = x.split("?", 1)[0].split("#", 1)[0].rsplit("/", 1)[-1].split("@", 1)[0]
+            found.setdefault(name, set()).add(x)
+    return found
+
+
+def recipe_purl(purls, pn, version):
+    """The recipe's PURL: the one with its version, or the only one."""
+    cands = sorted((purls or {}).get(pn, ()))
+    for u in cands:
+        ver = u.split("?", 1)[0].split("#", 1)[0].rpartition("@")[2]
+        if urllib.parse.unquote(ver) == version:
+            return u
+    return cands[0] if len(cands) == 1 else None
+
+
 def write_recipe(a, pn, p, res, results, statements, default_cpe):
     results += res
     lines = cve_status_lines(res)
     if lines:
         with open(os.path.join(a.out, "cve-status", pn + ".inc"), "w") as f:
             f.write("\n".join(lines) + "\n")
-    cpe = (p.get("cpes") or [default_cpe])[0]
-    a.products[pn] = (p.get("version", ""), cpe)
-    statements += openvex(res, cpe, a.author)["statements"]
+    cpes = p.get("cpes") or [default_cpe]
+    purl = recipe_purl(a.purls, pn, p.get("version", ""))
+    a.products[pn] = (p.get("version", ""), cpes[0], purl)
+    statements += openvex(res, cpes, a.author, purl)["statements"]
 
 
 def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
@@ -1640,6 +1693,8 @@ def scan_main(argv):
     ap.add_argument("--tmpdir", required=True, help="the build TMPDIR")
     ap.add_argument("--manifest", help="the image .manifest (default: next to --report); "
                     "'none' to not check what the image installs")
+    ap.add_argument("--sbom", help="the image .spdx.json SBOM, for the recipe PURLs in the "
+                    "OpenVEX output (default: next to --report; 'none' for CPEs only)")
     ap.add_argument("--repos-dir", default=os.path.expanduser("~/.cache/cvereach/repos"),
                     help="where upstream repositories are cloned")
     ap.add_argument("--repo", action="append", default=[],
@@ -1692,6 +1747,11 @@ def scan_main(argv):
     with open(a.report) as f:
         rep = json.load(f)
     a.products = {}
+    sbom = a.sbom or re.sub(r"\.sbom-cve-check\.yocto\.json$", ".spdx.json", a.report)
+    a.purls = {} if sbom == "none" or sbom == a.report else sbom_purls(sbom)
+    print(f"recipe PURLs: {len(a.purls)} from {sbom}" if a.purls else
+          "recipe PURLs: none (no SPDX SBOM next to the report), OpenVEX uses CPEs only",
+          flush=True)
     os.makedirs(os.path.join(a.out, "cve-status"), exist_ok=True)
 
     rows, results, statements = [], [], []

@@ -206,7 +206,28 @@ class Formats(unittest.TestCase):
         {"cve": "CVE-2026-4", "package": "foo", "verdict": "REVIEW", "why": "?"},
         {"cve": "CVE-2026-5", "package": "foo", "verdict": "AFFECTED", "why": "c.c"},
     ]
-    products = {"foo": ("1.0", "cpe:2.3:a:x:foo:1.0:*:*:*:*:*:*:*")}
+    products = {"foo": ("1.0", "cpe:2.3:a:x:foo:1.0:*:*:*:*:*:*:*", "pkg:yocto/core/foo@1.0")}
+
+    def test_vex_products(self):
+        cpes = ["cpe:2.3:a:x:foo:1.0:*:*:*:*:*:*:*", "cpe:2.3:a:y:foo:1.0:*:*:*:*:*:*:*"]
+        self.assertEqual(c.vex_products(cpes), [{"@id": x, "identifiers": {"cpe23": x}}
+                                                for x in cpes])
+        p = c.vex_products(cpes, "pkg:yocto/core/foo@1.0")
+        self.assertEqual(p[0], {"@id": "pkg:yocto/core/foo@1.0",
+                                "identifiers": {"purl": "pkg:yocto/core/foo@1.0",
+                                                "cpe23": cpes[0]}})
+        self.assertEqual(p[1], {"identifiers": {"cpe23": cpes[1]}})
+        self.assertEqual(c.vex_products(cpes[0]), [{"@id": cpes[0],
+                                                    "identifiers": {"cpe23": cpes[0]}}])
+
+    def test_recipe_purl(self):
+        purls = {"util-linux": {"pkg:yocto/core/util-linux@2.42.4"},
+                 "foo": {"pkg:yocto/core/foo@1.0%2Bgit", "pkg:yocto/core/foo@2.0"}}
+        self.assertEqual(c.recipe_purl(purls, "util-linux", "2.42.4"),
+                         "pkg:yocto/core/util-linux@2.42.4")
+        self.assertIsNone(c.recipe_purl(purls, "util-linux-libuuid", "2.42.4"))
+        self.assertEqual(c.recipe_purl(purls, "foo", "1.0+git"), "pkg:yocto/core/foo@1.0%2Bgit")
+        self.assertIsNone(c.recipe_purl(purls, "foo", "3.0"))  # two PURLs, none matches
 
     def test_csaf_vex_profile_rules(self):
         d = c.csaf_vex(self.results, self.products, "me", "https://example.org")
@@ -229,6 +250,7 @@ class Formats(unittest.TestCase):
 
     def test_cyclonedx(self):
         d = c.cyclonedx_vex(self.results, self.products)
+        self.assertEqual(d["components"][0]["purl"], "pkg:yocto/core/foo@1.0")
         refs = {x["bom-ref"] for x in d["components"]}
         states = {"resolved", "not_affected", "exploitable", "in_triage"}
         for v in d["vulnerabilities"]:
@@ -327,6 +349,13 @@ class EndToEnd(unittest.TestCase):
             inc = f.read()
         self.assertNotIn("CVE-2026-5004", inc)  # image-specific: not in CVE_STATUS
         self.assertIn("CVE-2026-5007", inc)
+
+    def test_openvex_purl(self):
+        with open(os.path.join(self.out, "openvex.json")) as f:
+            st = json.load(f)["statements"]
+        ids = {s["vulnerability"]["name"]: s["products"][0]["@id"] for s in st}
+        self.assertEqual(ids["CVE-2026-5001"], "pkg:yocto/core/libfoo@1")  # from the SBOM
+        self.assertTrue(ids["CVE-2026-6001"].startswith("cpe:2.3:"))  # barlib: no PURL
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.7.2
+Version 0.8
 
 Does a CVE reach your build?
 
@@ -114,6 +114,16 @@ company or project URL).
 Verdicts that depend on what one image installs go only to `openvex.json`,
 not to `CVE_STATUS`, because a recipe is shared by all your images.
 
+Each recipe in `openvex.json` is identified by its PURL
+(`pkg:yocto/LAYER/RECIPE@VERSION`), read from the image `.spdx.json` next to
+the report (or `--sbom`), and by all its CPEs. With an sbom-cve-check version
+that matches OpenVEX statements by PURL, each recipe gets its own status even
+when recipes share a CPE (for example `util-linux` and `util-linux-libuuid`,
+or a kernel recipe and `linux-libc-headers`). Older versions match the CPEs.
+To use it in the build:
+
+    SBOM_CVE_CHECK_EXTRA_ARGS = "--add-db openvex-file /path/to/cvereach-out/openvex.json"
+
 Kernel recipes use the files the kernel CNA lists in each CVE record and the
 kbuild `.o.cmd` files of the kernel build, so no debug info and no kernel
 repository are needed. If a fix commit the record links to is in the git
@@ -212,6 +222,12 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.8
+- OpenVEX: identify each recipe by its PURL from the image SPDX SBOM
+  (`--sbom`, default next to the report) and by all its CPEs, not only the
+  first one, so recipes sharing a CPE no longer get each other's statuses
+- CSAF and CycloneDX outputs include the PURL too
 
 0.7.2
 - A CVE whose record names only build files (Kconfig, Makefile) is not

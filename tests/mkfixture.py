@@ -232,6 +232,16 @@ write(f"{img}/test-image-machine.rootfs-1.sbom-cve-check.yocto.json", json.dumps
                            "CVE-2026-7005", "CVE-2026-7006", "CVE-2026-7007"]),
     ]}))
 
+# the image SPDX SBOM: OE-core gives every recipe a pkg:yocto PURL; here only libfoo
+write(f"{img}/test-image-machine.rootfs-1.spdx.json", json.dumps({
+    "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [
+        {"type": "software_Package", "name": "libfoo1",
+         "software_packageUrl": "pkg:yocto/core/libfoo@1",
+         "externalIdentifier": [{"type": "ExternalIdentifier",
+                                 "externalIdentifierType": "packageUrl",
+                                 "identifier": "pkg:yocto/core/libfoo@1"}]},
+    ]}))
+
 # ------------------------------------------------------------ CVE records
 db = os.path.join(tmp, "deploy", "sbom-cve-check", "databases", "cvelist", "cves", "2026")
 
