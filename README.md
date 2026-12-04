@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.8
+Version 0.9
 
 Does a CVE reach your build?
 
@@ -48,9 +48,41 @@ cvereach finds the files from the fix itself:
    files the record points at (`/blob/` links)
 3. compare them with the files your build compiled (Yocto debug sources,
    kbuild `.o.cmd` files, DWARF, or a plain list)
-4. with the image manifest, check that the binary or script holding that
+4. check the lines the fix changes against the `#if` blocks of your source:
+   if every changed line is inside an `#if` that your build's configuration
+   leaves out, the code is not built (see below)
+5. with the image manifest, check that the binary or script holding that
    code is installed in the image
-5. optionally check whether the fix is already applied to your source tree
+6. optionally check whether the fix is already applied to your source tree
+
+### Configuration (`#if` blocks)
+
+A file can be compiled while the vulnerable code in it is not:
+`#ifdef CONFIG_FOO` around it, and `CONFIG_FOO` is off. cvereach reads what
+the build's configuration says:
+
+- Kconfig builds (Linux, U-Boot, BusyBox, barebox): the generated
+  `autoconf.h` lists every option that is set; an option it does not list
+  is off. `CONFIG_` names that headers or `-D` flags define themselves
+  (U-Boot board headers, `CONFIG_SPL_BUILD`) are treated as unknown.
+- Other builds with a separate build directory (autotools, meson, cmake):
+  the generated configuration headers (`config.h`, `configuration.h`,
+  `xmlversion.h`, `*_config.h`); a name is known only if such a header
+  defines it or says `/* #undef X */`, and not if the source or a `-D` flag
+  defines it too.
+
+It then finds each changed line in your source tree and evaluates the `#if`,
+`#ifdef`, `#elif` and `#else` around it (`defined()`, `IS_ENABLED()`,
+U-Boot's `CONFIG_IS_ENABLED()`, BusyBox's `ENABLE_X`, arithmetic). Anything
+it cannot evaluate counts as built. Example evidence:
+
+```
+NOT_AFFECTED: the fix changes only code this configuration does not build:
+drivers/foo/foo.c inside #ifdef CONFIG_FOO_DEBUG; fix 2d6747eb01b8
+```
+
+For the kernel this needs the fix diffs, so it runs with `--kernel-backports`.
+Turn it off with `--no-config`.
 
 Each CVE gets a verdict with evidence:
 
@@ -195,6 +227,10 @@ check" and leaves the decision to you (here it is needed too).
   (code path not reachable); that needs a human.
 - Backport detection reverse-applies the upstream patch without fuzz; a
   backport with different context is reported as not applied.
+- The configuration check sees `#if` blocks only. Code switched off by a C
+  `if (IS_ENABLED(...))` or BusyBox `if (ENABLE_X)` is compiled and then
+  dropped by the compiler: cvereach still counts it as built. Without a
+  separate build directory (in-tree builds) only Kconfig options are known.
 
 ## Checking the verdicts
 
@@ -222,6 +258,12 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.9
+- A CVE whose fix changes only lines inside `#if` blocks that the build's
+  configuration leaves out is `NOT_AFFECTED`, with the `#if` as evidence:
+  Kconfig `autoconf.h` for the kernel, U-Boot and BusyBox, generated
+  configuration headers for other recipes (`--no-config` to turn it off)
 
 0.8
 - OpenVEX: identify each recipe by its PURL from the image SPDX SBOM

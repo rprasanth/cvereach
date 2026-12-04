@@ -277,6 +277,151 @@ def run(cmd, **kw):
     return r
 
 
+class Config(unittest.TestCase):
+    """#if blocks the build configuration leaves out."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+
+    def write(self, rel, text):
+        p = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def macros(self, vals, complete=("CONFIG_",)):
+        m = c.Macros()
+        m.vals, m.complete = dict(vals), complete
+        return m
+
+    def test_eval_if(self):
+        m = self.macros({"CONFIG_A": 1, "CONFIG_B_MODULE": 1, "CONFIG_SPL_NET": 1})
+        states, _ = c.config_regions("", m)
+        U = c.UNKNOWN
+
+        def ev(e):
+            return c.config_regions(f"#if {e}\nx\n#endif\n", m)[0][1]
+        self.assertIs(ev("defined(CONFIG_A)"), True)
+        self.assertIsInstance(ev("defined CONFIG_NOT_SET"), tuple)
+        self.assertIs(ev("IS_ENABLED(CONFIG_B)"), True)
+        self.assertIsInstance(ev("IS_BUILTIN(CONFIG_B)"), tuple)
+        self.assertIs(ev("CONFIG_IS_ENABLED(NET)"), True)          # U-Boot SPL option
+        self.assertIsInstance(ev("CONFIG_IS_ENABLED(USB)"), tuple)
+        self.assertIsInstance(ev("IS_ENABLED(CONFIG_X) && OTHER"), tuple)
+        self.assertIs(ev("IS_ENABLED(CONFIG_X) || OTHER"), U)      # OTHER is not known
+        self.assertIs(ev("LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)"), U)
+        self.assertIs(ev("(2 + 3) * 2 == 10"), True)
+        self.assertIs(ev("__has_include(<a.h>)"), U)
+
+    def test_regions(self):
+        m = self.macros({"CONFIG_A": 1})
+        text = ("a\n#ifdef CONFIG_X\nx1\n#else\ne1\n#endif\n#if defined(CONFIG_A)\na1\n"
+                "#elif OTHER\nx2\n#endif\n#if OTHER\nu1\n#endif\n/*\n#if 0\n*/\nc1\n"
+                "#define LOCAL 0\n#if LOCAL\nx3\n#endif\n")
+        states, defs = c.config_regions(text, m)
+        got = dict(zip(text.split("\n"), states))
+        self.assertEqual(got["x1"], (False, "#ifdef CONFIG_X"))
+        self.assertIs(got["e1"], True)
+        self.assertIs(got["a1"], True)
+        self.assertEqual(got["x2"], (False, "the #elif side of #if defined(CONFIG_A)"))
+        self.assertIs(got["u1"], c.UNKNOWN)
+        self.assertIs(got["c1"], True)            # an #if in a comment is no #if
+        self.assertEqual(got["x3"], (False, "#if LOCAL"))
+        self.assertEqual(defs, [("LOCAL", 0)])
+
+    def test_kbuild_macros(self):
+        # U-Boot: one build directory per UBOOT_CONFIG
+        self.write("build/sd/include/generated/autoconf.h",
+                   "#define CONFIG_A 1\n#define CONFIG_STR \"x\"\n")
+        self.write("build/sd/drivers/.x.o.cmd",
+                   "savedcmd_drivers/x.o := gcc -DCONFIG_SPL_BUILD -c x.c\n"
+                   "source_drivers/x.o := drivers/x.c\n\ndeps_drivers/x.o := \\\n"
+                   "  include/configs/board.h \\\n\n")
+        self.write("src/include/configs/board.h", "#define CONFIG_SYS_BOARD_X 1\n")
+        comp = c.compiled_from_kbuild(os.path.join(self.d, "build"), objects=True)
+        m = c.kbuild_macros(os.path.join(self.d, "build"), comp, [os.path.join(self.d, "src")])
+        self.assertEqual(m.get("CONFIG_A"), 1)
+        self.assertIsNone(m.get("CONFIG_NOT_SET"))
+        self.assertIs(m.get("CONFIG_SPL_BUILD"), c.UNKNOWN)      # -D on the command line
+        self.assertIs(m.get("CONFIG_SYS_BOARD_X"), c.UNKNOWN)    # defined by a header
+        self.assertIs(m.get("HAVE_X"), c.UNKNOWN)
+
+    def test_header_macros(self):
+        self.write("build/config.h", "#define HAVE_A 1\n/* #undef HAVE_B */\n/* #undef HAVE_D */\n"
+                   "/* #undef HAVE_E */\n")
+        self.write("build/include/libxml/xmlversion.h",
+                   "#ifndef __XML_VERSION_H__\n#define __XML_VERSION_H__\n"
+                   "#if 0\n#define LIBXML_X_ENABLED\n#endif\n#if 1\n#define LIBXML_Y_ENABLED\n#endif\n"
+                   "#endif\n")
+        self.write("build/include/openssl/configuration.h",
+                   "#ifndef OPENSSL_CONFIGURATION_H\n# define OPENSSL_CONFIGURATION_H\n"
+                   "# ifndef OPENSSL_NO_QUIC\n#  define OPENSSL_NO_QUIC\n# endif\n#endif\n")
+        self.write("build/Makefile", "DEFS = -DHAVE_CONFIG_H -DHAVE_D\n")
+        self.write("src/compat.h", "#ifndef HAVE_E\n#define HAVE_E 1\n#endif\n")
+        m = c.header_macros(self.d, os.path.join(self.d, "build"), os.path.join(self.d, "src"))
+        self.assertEqual(m.get("HAVE_A"), 1)
+        self.assertIsNone(m.get("HAVE_B"))
+        self.assertIs(m.get("HAVE_D"), c.UNKNOWN)       # -D flag
+        self.assertIs(m.get("HAVE_E"), c.UNKNOWN)       # the source defines it
+        self.assertIsNone(m.get("LIBXML_X_ENABLED"))
+        self.assertEqual(m.get("LIBXML_Y_ENABLED"), "")
+        self.assertIs(m.get("ANYTHING_ELSE"), c.UNKNOWN)
+        self.assertEqual(m.get("OPENSSL_NO_QUIC"), "?")       # defined, value not known
+        # code: a default value does not make the real value known
+        states, _defs = c.config_regions("#ifndef HAVE_F\n#define HAVE_F 0\n#endif\n"
+                                         "#if HAVE_F\nx\n#endif\n", m)
+        self.assertIs(states[4], c.UNKNOWN)
+        # in-tree build: no separate build directory, nothing is trusted
+        self.assertIsNone(c.header_macros(self.d, os.path.join(self.d, "src"),
+                                          os.path.join(self.d, "src")))
+
+    def git(self, repo, *args):
+        return subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@t",
+                               *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_config_check(self):
+        repo = os.path.join(self.d, "up")
+        body = "".join(f"int pad{i};\n" for i in range(10))
+        code = (body + "#ifdef HAVE_ZLIB\nstatic int inflate_it(int n)\n{\n\treturn buf[n];\n}\n"
+                "#endif\n" + body + "#ifdef HAVE_A\nstatic int parse(int n)\n{\n\treturn tab[n];\n}\n"
+                "#endif\n")
+        self.write("up/src/a.c", code)
+        os.makedirs(repo, exist_ok=True)
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "init")
+        # your source: the same code, a bit further down
+        self.write("src/src/a.c", "/* vendor header */\n" + code)
+        p = self.write("up/src/a.c", code.replace("return buf[n];", "return n < 64 ? buf[n] : 0;"))
+        self.git(repo, "commit", "-q", "-am", "fix inflate")
+        fix1 = self.git(repo, "rev-parse", "HEAD")
+        with open(p, "w") as f:
+            f.write(code.replace("return tab[n];", "if (n >= 64)\n\t\treturn 0;\n\treturn tab[n];"))
+        self.git(repo, "commit", "-q", "-am", "fix parse")
+        fix2 = self.git(repo, "rev-parse", "HEAD")
+        hunks = c.fix_hunks(repo, fix2, "src/a.c")
+        self.assertTrue(any(ch for _t, ch in hunks[0]))
+        self.write("build/config.h", "#define HAVE_A 1\n/* #undef HAVE_ZLIB */\n")
+        m = c.header_macros(self.d, os.path.join(self.d, "build"), os.path.join(self.d, "src"))
+        cc = c.ConfigCheck(m)
+
+        def path_of(f):
+            return os.path.join(self.d, "src", f)
+        why = cc.off(repo, [[fix1]], ["src/a.c"], path_of)
+        self.assertEqual(why, "src/a.c inside #ifdef HAVE_ZLIB")
+        self.assertIsNone(cc.off(repo, [[fix2]], ["src/a.c"], path_of))      # HAVE_A is set
+        self.assertIsNone(cc.off(repo, [[fix1], [fix2]], ["src/a.c"], path_of))  # both needed
+        # the fixed code is not in your source: no decision
+        self.write("src/src/a.c", "int other;\n")
+        self.assertIsNone(c.ConfigCheck(m).off(repo, [[fix1]], ["src/a.c"], path_of))
+
+    def test_locate_short_piece(self):
+        lines = ["#ifdef X", "return 0;", "#endif", "return 0;"]
+        hunk = [("ctx a", False), ("return 0;", True), ("ctx b", False)]
+        self.assertEqual(c.locate(hunk, lines), [])   # one short line: could be anywhere
+
+
 class EndToEnd(unittest.TestCase):
     """Scan the fake build and check every verdict."""
 
@@ -318,6 +463,8 @@ class EndToEnd(unittest.TestCase):
             "CVE-2026-7005": "NOT_AFFECTED",  # kernel module not in the image
             "CVE-2026-7006": "FIXED",         # kernel: fixed in 7.2.10, kernel is 7.2.15
             "CVE-2026-7007": "NOT_AFFECTED",  # host tool
+            "CVE-2026-7008": "NOT_AFFECTED",  # fix inside #ifdef of an unset option
+            "CVE-2026-7009": "AFFECTED",      # fix inside #if of a set option
         }
         got = {k: self.v[k]["verdict"] for k in expect if k in self.v}
         self.assertEqual(got, expect)
@@ -330,6 +477,9 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("mainline v7.2", self.v["CVE-2026-7001"]["why"])
         self.assertIn("applied in", self.v["CVE-2026-7003"]["why"])
         self.assertIn("fixed in 7.2.20", self.v["CVE-2026-7004"]["why"])
+        self.assertIn("inside #ifdef CONFIG_FOO_DEBUG", self.v["CVE-2026-7008"]["why"])
+        self.assertTrue(self.v["CVE-2026-7008"].get("config_off"))
+        self.assertNotIn("_used", self.v["CVE-2026-7009"])
 
     def test_spotcheck(self):
         t = self.root

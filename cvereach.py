@@ -10,8 +10,9 @@ It also checks whether the fix is already applied to your source tree.
 
 Verdicts:
   FIXED         the fix is already in your source (backport or newer version)
-  NOT_AFFECTED  the files the fix changes are not compiled, or not shipped
-                in the image
+  NOT_AFFECTED  the files the fix changes are not compiled, not shipped in
+                the image, or the changed lines are inside #if blocks the
+                build's configuration leaves out
   AFFECTED      at least one changed file is compiled and shipped, and the
                 fix is missing
   REVIEW        no usable fix commit found, or the data is not conclusive
@@ -33,7 +34,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = "0.8"
+VERSION = "0.9"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
@@ -157,8 +158,9 @@ def compiled_from_kbuild(builddir, strict=True, objects=False):
     """Kbuild (Linux, U-Boot, BusyBox) keeps a .<obj>.o.cmd file per object
     with the source and every header it included. With objects=True, also
     remember which objects each file went into."""
-    files, bins = set(), {}
+    files, bins, defines = set(), {}, set()
     src_re = re.compile(r"^source_\S+\s*:=\s*(\S+)")
+    dflag = re.compile(r"-D\s*((?:CONFIG|ENABLE)_\w+)")
     for root, _dirs, names in os.walk(builddir):
         for n in names:
             if not (n.startswith(".") and n.endswith(".o.cmd")):
@@ -171,6 +173,8 @@ def compiled_from_kbuild(builddir, strict=True, objects=False):
                     tok = None
                     if m:
                         tok = m.group(1)
+                    elif line.startswith(("cmd_", "savedcmd_")):
+                        defines.update(dflag.findall(line))
                     elif line.startswith("deps_"):
                         in_deps = True
                     elif in_deps:
@@ -186,7 +190,9 @@ def compiled_from_kbuild(builddir, strict=True, objects=False):
                             bins.setdefault(path, set()).add(obj)
     if not files:
         return fail(strict, f"no kbuild .o.cmd files in {builddir}")
-    return Compiled(files, f"kbuild .o.cmd files in {builddir}", True, bins)
+    c = Compiled(files, f"kbuild .o.cmd files in {builddir}", True, bins)
+    c.cmd_defines = defines
+    return c
 
 
 def compiled_from_elf(paths):
@@ -270,6 +276,560 @@ class Source:
                             todo.append(h)
             self._reach[key] = seen
         return self._reach[key]
+
+
+# ---------------------------------------------------------------- configuration
+
+# A value the build's configuration does not tell. Three-valued logic: an
+# #if block is "not built" only when its condition is surely false.
+UNKNOWN = type("Unknown", (), {"__repr__": lambda self: "UNKNOWN"})()
+
+# generated headers that hold the build configuration
+CONFIG_HEADER = re.compile(r"(config|configuration|conf)\.h$|^xmlversion\.h$")
+CODE_TEXT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'',
+                       re.S)
+DIRECTIVE = re.compile(r"^\s*#\s*(\w+)\s*(.*?)\s*$")
+COMMENT_UNDEF = re.compile(r"^\s*/\*\s*#\s*undef\s+(\w+)\s*\*/", re.M)
+TOKEN = re.compile(r"\s*(?:(0[xX][0-9a-fA-F]+|\d+)[uUlL]*|([A-Za-z_]\w*)|"
+                   r"(&&|\|\||==|!=|<=|>=|<<|>>|[!~()<>+\-*/%&|^?:,]))")
+BINARY = {"*": 10, "/": 10, "%": 10, "+": 9, "-": 9, "<<": 8, ">>": 8,
+          "<": 7, "<=": 7, ">": 7, ">=": 7, "==": 6, "!=": 6, "&": 5, "^": 4,
+          "|": 3, "&&": 2, "||": 1}
+
+
+def strip_comments(text):
+    """Comments out (newlines kept, so line numbers stay), strings kept."""
+    def repl(m):
+        s = m.group(0)
+        return s if s[0] in "\"'" else " " + "\n" * s.count("\n")
+    return CODE_TEXT.sub(repl, text)
+
+
+def c_int(text):
+    """The integer a macro value stands for, or None."""
+    t = (text or "").strip()
+    while t.startswith("(") and t.endswith(")"):
+        t = t[1:-1].strip()
+    m = re.fullmatch(r"(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)[uUlL]*", t)
+    if not m:
+        return None
+    v = m.group(1)
+    return int(v, 16) if v[:2].lower() == "0x" else int(v, 8) if v.startswith("0") else int(v)
+
+
+class Macros:
+    """What the build configuration says about macros: an int or a string
+    when defined, None when surely not defined, UNKNOWN otherwise. Names with
+    a 'complete' prefix (CONFIG_ in a Kconfig build) are not defined when the
+    generated header does not list them."""
+
+    def __init__(self):
+        self.vals, self.complete, self.headers = {}, (), []
+
+    def get(self, name):
+        if name in self.vals:
+            return self.vals[name]
+        if self.complete and name.startswith(self.complete):
+            return None
+        return UNKNOWN
+
+    def set(self, name, value):
+        old = self.vals.get(name, value)
+        self.vals[name] = value if old == value or old is value else UNKNOWN
+
+    def forget(self, names):
+        """Names something else may define: their value is not known."""
+        for n in names:
+            self.vals[n] = UNKNOWN
+
+    def read_header(self, path):
+        try:
+            with open(path, errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return
+        self.headers.append(path)
+        for n in COMMENT_UNDEF.findall(text):   # autotools/cmake: /* #undef X */
+            self.set(n, None)
+        _states, defs = config_regions(text, self, dead_defines=True)
+        for n, v in defs:
+            self.set(n, v)
+
+
+class _Expr:
+    """#if expression evaluator; a value is an int or UNKNOWN."""
+
+    def __init__(self, text, lookup):
+        self.toks, pos = [], 0
+        text = text.strip()
+        while pos < len(text):
+            m = TOKEN.match(text, pos)
+            if not m or m.end() == pos:
+                raise ValueError(text)
+            if m.group(1):
+                n = c_int(m.group(1))
+                if n is None:
+                    raise ValueError(m.group(1))
+                self.toks.append(("num", n))
+            elif m.group(2):
+                self.toks.append(("id", m.group(2)))
+            else:
+                self.toks.append(("op", m.group(3)))
+            pos = m.end()
+        self.i, self.lookup = 0, lookup
+
+    def peek(self):
+        return self.toks[self.i] if self.i < len(self.toks) else ("end", None)
+
+    def take(self, op=None):
+        t = self.peek()
+        if op and t != ("op", op):
+            raise ValueError(op)
+        self.i += 1
+        return t
+
+    def args(self):
+        """Raw tokens of a function-like macro's arguments."""
+        self.take("(")
+        depth, cur, out = 1, [], []
+        while True:
+            t = self.take()
+            if t[0] == "end":
+                raise ValueError("(")
+            if t == ("op", "("):
+                depth += 1
+            elif t == ("op", ")"):
+                depth -= 1
+                if depth == 0:
+                    out.append(cur)
+                    return out
+            elif t == ("op", ",") and depth == 1:
+                out.append(cur)
+                cur = []
+                continue
+            cur.append(t)
+
+    def primary(self):
+        kind, v = self.take()
+        if kind == "num":
+            return v
+        if kind == "op":
+            if v == "(":
+                r = self.expr(0)
+                self.take(")")
+                return r
+            if v in "!~-+":
+                x = self.primary()
+                if x is UNKNOWN:
+                    return UNKNOWN
+                return {"!": int(not x), "~": ~x, "-": -x, "+": x}[v]
+            raise ValueError(v)
+        if kind != "id":
+            raise ValueError(v)
+        if v == "defined":
+            if self.peek() == ("op", "("):
+                self.take("(")
+                name = self.take()
+                self.take(")")
+            else:
+                name = self.take()
+            return self.lookup(name[1], True)
+        if self.peek() == ("op", "("):
+            a = self.args()
+            name = a[0][0][1] if a and a[0] and a[0][0][0] == "id" else None
+            return self.function(v, name)
+        return self.lookup(v, False)
+
+    def function(self, fn, name):
+        if not name:
+            return UNKNOWN
+
+        def one(n):   # Kconfig: 1 when set to y (or m for the _MODULE name)
+            x = self.lookup(n, False)
+            return x if x is UNKNOWN else int(x == 1)
+
+        if fn == "IS_BUILTIN":
+            return one(name)
+        if fn == "IS_MODULE":
+            return one(name + "_MODULE")
+        if fn in ("IS_ENABLED", "IS_REACHABLE"):
+            return _or(one(name), one(name + "_MODULE"))
+        if fn == "CONFIG_IS_ENABLED":   # U-Boot: any build phase
+            r = 0
+            for p in ("CONFIG_", "CONFIG_SPL_", "CONFIG_TPL_", "CONFIG_VPL_"):
+                r = _or(r, one(p + name))
+            return r
+        return UNKNOWN
+
+    def expr(self, prec):
+        left = self.primary()
+        while True:
+            kind, op = self.peek()
+            if kind != "op" or (op not in BINARY and op != "?"):
+                return left
+            p = 0 if op == "?" else BINARY[op]
+            if p < prec or (op == "?" and prec > 0):
+                return left
+            self.take()
+            if op == "?":
+                a = self.expr(0)
+                self.take(":")
+                b = self.expr(0)
+                left = (a if a == b else UNKNOWN) if left is UNKNOWN else (a if left else b)
+                continue
+            right = self.expr(p + 1)
+            if op == "&&":
+                left = _and(left, right)
+            elif op == "||":
+                left = _or(left, right)
+            elif left is UNKNOWN or right is UNKNOWN:
+                left = UNKNOWN
+            elif op in "/%" and right == 0:
+                left = UNKNOWN
+            else:
+                left = {"*": lambda: left * right, "/": lambda: int(left / right),
+                        "%": lambda: left % right, "+": lambda: left + right,
+                        "-": lambda: left - right, "<<": lambda: left << right,
+                        ">>": lambda: left >> right, "<": lambda: int(left < right),
+                        "<=": lambda: int(left <= right), ">": lambda: int(left > right),
+                        ">=": lambda: int(left >= right), "==": lambda: int(left == right),
+                        "!=": lambda: int(left != right), "&": lambda: left & right,
+                        "^": lambda: left ^ right, "|": lambda: left | right}[op]()
+
+
+def _and(a, b):
+    if a == 0 or b == 0:
+        return 0
+    return UNKNOWN if UNKNOWN in (a, b) else 1
+
+
+def _or(a, b):
+    if (a is not UNKNOWN and a) or (b is not UNKNOWN and b):
+        return 1
+    return UNKNOWN if UNKNOWN in (a, b) else 0
+
+
+def eval_if(text, lookup):
+    """True, False or UNKNOWN for an #if expression."""
+    try:
+        e = _Expr(text, lookup)
+        v = e.expr(0)
+        if e.peek()[0] != "end":
+            return UNKNOWN
+    except Exception:   # anything this small evaluator cannot read
+        return UNKNOWN
+    return v if v is UNKNOWN else bool(v)
+
+
+def config_regions(text, macros, dead_defines=False):
+    """For each line of a C file: True (built), False (inside an #if that is
+    false in this build: then the line is (False, why)) or UNKNOWN. Also the
+    #define/#undef the file itself does, as [(name, value)]; with
+    dead_defines, a #define inside a false #if as (name, None): in a
+    generated config header (xmlversion.h: #if 0 / #define X) that is how
+    an option says it is off."""
+    lines = strip_comments(text).split("\n")
+    states = [True] * len(lines)
+    local, defs, stack = {}, [], []
+
+    def lookup(name, is_defined):
+        v = local[name] if name in local else macros.get(name)
+        if v is UNKNOWN:
+            return UNKNOWN
+        if is_defined:
+            return int(v is not None)
+        if v is None:
+            return 0
+        if isinstance(v, int):
+            return v
+        n = c_int(v)
+        return UNKNOWN if n is None else n
+
+    def state(frames):
+        for f in frames:
+            if f["val"] is False:
+                return (False, f["why"])
+        return UNKNOWN if any(f["val"] is UNKNOWN for f in frames) else True
+
+    # an include guard (#ifndef G / #define G ... #endif around the whole
+    # file) is true when the file is compiled
+    dirs = [d.group(1) for d in (DIRECTIVE.match(l) for l in lines) if d]
+    names = [d.group(2).split()[:1] for d in (DIRECTIVE.match(l) for l in lines) if d]
+    guard = None
+    if len(dirs) >= 3 and dirs[:2] == ["ifndef", "define"] and names[0] and names[0] == names[1]:
+        depth = 0
+        for k, d in enumerate(dirs):
+            depth += d in ("if", "ifdef", "ifndef")
+            depth -= d == "endif"
+            if depth == 0:
+                if k == len(dirs) - 1:
+                    guard = names[0][0]
+                break
+
+    i = 0
+    while i < len(lines):
+        j, logical = i, lines[i]
+        while logical.endswith("\\") and j + 1 < len(lines):
+            j += 1
+            logical = logical[:-1] + " " + lines[j]
+        m = DIRECTIVE.match(logical)
+        if not m:
+            st = state(stack)
+        else:
+            d, rest = m.group(1), m.group(2)
+            outer = state(stack[:-1] if d in ("elif", "elifdef", "elifndef", "else", "endif")
+                          else stack)
+            st = outer
+            if d in ("if", "ifdef", "ifndef"):
+                if d == "ifndef" and guard and rest.split()[:1] == [guard]:
+                    v, guard = True, None
+                elif d == "if":
+                    v = eval_if(rest, lookup)
+                else:
+                    n = lookup(rest.split()[0], True) if rest.split() else UNKNOWN
+                    v = UNKNOWN if n is UNKNOWN else (bool(n) if d == "ifdef" else not n)
+                stack.append({"val": v, "taken": v is True, "open": v is UNKNOWN,
+                              "first": f"#{d} {rest}", "why": f"#{d} {rest}"})
+            elif d in ("elif", "elifdef", "elifndef", "else") and stack:
+                f = stack[-1]
+                if d == "else":
+                    c = True
+                elif d == "elif":
+                    c = eval_if(rest, lookup)
+                else:
+                    n = lookup(rest.split()[0], True) if rest.split() else UNKNOWN
+                    c = UNKNOWN if n is UNKNOWN else (bool(n) if d == "elifdef" else not n)
+                if f["taken"]:
+                    v = False
+                elif f["open"]:
+                    v = False if c is False else UNKNOWN
+                else:
+                    v = c
+                why = f"#{d} {rest}".strip()
+                if f["taken"]:
+                    why = f"the {'#else' if d == 'else' else '#' + d} side of {f['first']}"
+                f.update(val=v, taken=f["taken"] or v is True, open=f["open"] or v is UNKNOWN,
+                         why=why)
+            elif d == "endif" and stack:
+                stack.pop()
+            elif d == "define" and isinstance(outer, tuple) and dead_defines:
+                dm = re.match(r"(\w+)", rest)
+                if dm:
+                    defs.append((dm.group(1), None))
+            elif d in ("define", "undef") and not isinstance(outer, tuple):
+                dm = re.match(r"(\w+)(\()?\s*(.*)$", rest)
+                if dm:
+                    name = dm.group(1)
+                    if (outer is UNKNOWN and d == "define" and stack
+                            and stack[-1]["first"].split() == ["#ifndef", name]
+                            and state(stack[:-1]) is True):
+                        val = "?"   # #ifndef X / #define X: X is defined either way
+                    elif outer is UNKNOWN:
+                        val = UNKNOWN
+                    elif d == "undef":
+                        val = None
+                    elif dm.group(2):
+                        val = "()"           # function-like: defined, no number
+                    else:
+                        n = c_int(dm.group(3))
+                        val = dm.group(3) if n is None else n
+                    local[name] = val
+                    defs.append((name, val))
+        for k in range(i, j + 1):
+            states[k] = st
+        i = j + 1
+    return states, defs
+
+
+def kbuild_macros(builddir, compiled, srcdirs=()):
+    """Kconfig builds (Linux, U-Boot, BusyBox, barebox): the generated
+    autoconf.h lists every option that is set. CONFIG_ names that compiled
+    headers or command lines define themselves (U-Boot board headers,
+    -DCONFIG_SPL_BUILD) are left unknown."""
+    m = Macros()
+    # U-Boot in Yocto builds each UBOOT_CONFIG in its own subdirectory; with
+    # several, an option they set differently stays unknown
+    for depth in ("", "*", "*/*"):
+        for rel in ("include/generated/autoconf.h", "include/autoconf.h"):
+            for p in sorted(glob.glob(os.path.join(builddir, depth, rel))):
+                m.read_header(p)
+    if not m.headers:
+        return None
+    m.complete = ("CONFIG_",) + (("ENABLE_",) if any(k.startswith("ENABLE_") for k in m.vals)
+                                 else ())
+    own = set(getattr(compiled, "cmd_defines", ()))
+    define = re.compile(r"^[ \t]*#[ \t]*(?:define|undef)[ \t]+((?:CONFIG|ENABLE)_\w+)", re.M)
+    roots = [re.sub(r"/include(/generated)?/autoconf\.h$", "", h) for h in m.headers]
+    roots = list(dict.fromkeys(roots + [builddir] + [d for d in srcdirs if d]))
+    headers = [f for f in compiled.files if f.endswith(HEADER_EXT)
+               and not f.endswith("autoconf.h") and "include/config/" not in f]
+    missing = 0
+    for f in headers:
+        for p in ([f] if os.path.isabs(f) else [os.path.join(r, f) for r in roots]):
+            try:
+                with open(p, errors="replace") as fh:
+                    own.update(define.findall(fh.read()))
+                break
+            except OSError:
+                continue
+        else:
+            missing += 1
+    if missing > max(5, len(headers) // 100):
+        # cannot see which CONFIG_ names the code defines itself: trust only
+        # what autoconf.h says is set
+        m.complete = ()
+        print(f"   note: {missing} compiled headers not found, unset options are "
+              "treated as unknown", flush=True)
+    m.forget(own)
+    return m
+
+
+def header_macros(workdir, builddir, srcdir):
+    """Other builds (autotools, meson, cmake): the configuration headers the
+    build generated (config.h, configuration.h, xmlversion.h, ...), read only
+    from a build directory separate from the source. Names that the source
+    code or the compiler flags (-D) define themselves are left unknown."""
+    if not builddir or not os.path.isdir(builddir) or (
+            srcdir and os.path.realpath(builddir) == os.path.realpath(srcdir)):
+        return None
+    m = Macros()
+    flags = []
+    for root, dirs, names in os.walk(builddir):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for n in names:
+            if CONFIG_HEADER.search(n):
+                m.read_header(os.path.join(root, n))
+            elif n in ("Makefile", "build.ninja", "flags.make", "compile_commands.json"):
+                flags.append(os.path.join(root, n))
+    if not m.vals:
+        return None
+    flags.append(os.path.join(workdir, "temp", "run.do_compile"))
+    own = set()
+    dflag = re.compile(r"-D\s*([A-Za-z_]\w*)")
+    for p in flags:
+        try:
+            with open(p, errors="replace") as f:
+                own.update(dflag.findall(f.read()))
+        except OSError:
+            pass
+    known = {k for k, v in m.vals.items() if v is not UNKNOWN}
+    if srcdir and known:
+        redef = re.compile(r"^[ \t]*#[ \t]*(?:define|undef)[ \t]+(\w+)", re.M)
+        for root, dirs, names in os.walk(srcdir):
+            dirs[:] = [d for d in dirs if d not in (".git", ".pc")]
+            for n in names:
+                if n.endswith((".c", ".h", ".cc", ".cpp", ".hpp")):
+                    try:
+                        with open(os.path.join(root, n), errors="replace") as f:
+                            own.update(set(redef.findall(f.read())) & known)
+                    except OSError:
+                        pass
+    m.forget(own & set(m.vals))
+    return m
+
+
+def fix_hunks(repo, sha, path):
+    """The hunks commit `sha` makes in `path`, each as the lines before the
+    fix: [(text, changed)], 'changed' for a removed line or a line next to
+    an insertion."""
+    diff = run(["git", "-C", repo, "diff", "-U3", "--no-color", "--no-ext-diff",
+                sha + "^", sha, "--", path], check=False).stdout
+    hunks, cur, gap = [], None, False
+    for line in diff.splitlines():
+        if line.startswith("@@"):
+            cur, gap = [], False
+            hunks.append(cur)
+        elif cur is None or line.startswith("\\"):
+            continue
+        elif line.startswith("+"):
+            if cur:
+                cur[-1] = (cur[-1][0], True)
+            gap = True
+        elif line[:1] in (" ", "-"):
+            cur.append((line[1:], line[0] == "-" or gap))
+            gap = False
+    return [h for h in hunks if h]
+
+
+def locate(hunk, lines):
+    """Candidate places of a hunk in `lines`: lists of the changed lines'
+    indexes. The whole hunk first, then from its first to its last changed
+    line (the context may differ in your version)."""
+    norm = [l.strip() for l in lines]
+    changed = [k for k, (_t, c) in enumerate(hunk) if c]
+    if not changed:
+        return []
+    first, last = changed[0], changed[-1]
+    for whole, part in ((True, hunk), (False, hunk[first:last + 1])):
+        want = [t.strip() for t, _c in part]
+        # a short piece of code can be anywhere: only the whole hunk, or
+        # two real lines found exactly once
+        if not whole and sum(len(w) >= 8 for w in want) < 2:
+            continue
+        n = len(want)
+        hits = [i for i in range(len(norm) - n + 1)
+                if norm[i] == want[0] and norm[i:i + n] == want]
+        if hits and (whole or len(hits) == 1):
+            return [[i + k for k, (_t, c) in enumerate(part) if c] for i in hits]
+    return []
+
+
+class ConfigCheck:
+    """Is the code a fix changes built with this configuration?"""
+
+    def __init__(self, macros):
+        self.macros, self._regions = macros, {}
+
+    def regions(self, path):
+        if path not in self._regions:
+            try:
+                with open(path, errors="replace") as f:
+                    text = f.read()
+                self._regions[path] = (text.split("\n"), config_regions(text, self.macros)[0])
+            except OSError:
+                self._regions[path] = None
+        return self._regions[path]
+
+    def commit_off(self, repo, sha, files, path_of):
+        """{file: why} if every line `sha` changes in `files` is inside an
+        #if that is false in this build, else None."""
+        out = {}
+        for f in files:
+            p = path_of(f)
+            r = self.regions(p) if p else None
+            hunks = fix_hunks(repo, sha, f) if r else []
+            if not hunks:
+                return None
+            lines, states = r
+            whys = []
+            for h in hunks:
+                places = locate(h, lines)
+                if not places:
+                    return None
+                for idx in places:
+                    for k in idx:
+                        st = states[k] if k < len(states) else UNKNOWN
+                        if not isinstance(st, tuple):
+                            return None
+                        if st[1] not in whys:
+                            whys.append(st[1])
+            out[f] = whys
+        return out
+
+    def off(self, repo, groups, files, path_of):
+        """A text for the verdict if, for every fix (group of backports),
+        one commit changes only code this configuration does not build."""
+        parts = []
+        for shas in groups:
+            for sha in shas:
+                r = self.commit_off(repo, sha, files, path_of)
+                if r:
+                    parts += [f"{f} inside {w[0]}" + (f" (+{len(w) - 1} more)" if len(w) > 1 else "")
+                              for f, w in r.items()]
+                    break
+            else:
+                return None
+        return "; ".join(dict.fromkeys(parts)) if parts else None
 
 
 # ---------------------------------------------------------------- image
@@ -753,6 +1313,8 @@ def decide(res, files, compiled, src, ship, origin):
     unknown = [f for f in rel if st[f][0] == "unknown"]
     gone = [f for f in rel if st[f][0] == "not-shipped"]
 
+    res["_used"] = used
+
     def ev(fs):
         return "; ".join(f"{f}: {st[f][1]}" for f in fs[:3]) + (
             f" (+{len(fs) - 3} more)" if len(fs) > 3 else "")
@@ -912,7 +1474,8 @@ class History:
 
 
 def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
-            record_files=False, ship=None, repo_url=None, src=None, kgit=None):
+            record_files=False, ship=None, repo_url=None, src=None, kgit=None,
+            config=None):
     res = {"cve": cve, "fixes": [], "related": [], "verdict": "REVIEW", "why": ""}
     if ship is not None and not ship.any_in_image():
         res.update(verdict="NOT_AFFECTED", justification="component_not_present",
@@ -1022,6 +1585,13 @@ def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
             return res
 
     decide(res, files, compiled, src, ship, "the fix changes")
+    if res["verdict"] == "AFFECTED" and config and src:
+        off = config.off(repo, [[f["sha"] for f in g] for g in groups.values()],
+                         res.get("_used", []),
+                         lambda f: os.path.join(src.root, src.map(f)) if src.map(f) else None)
+        if off:
+            res.update(verdict="NOT_AFFECTED", config_off=True,
+                       why="the fix changes only code this configuration does not build: " + off)
     shas = ", ".join(g[0]["sha"] + (f" (or {len(g) - 1} backport{'s' if len(g) > 2 else ''})"
                                     if len(g) > 1 else "")
                      for g in groups.values())
@@ -1527,6 +2097,8 @@ def recipe_purl(purls, pn, version):
 
 
 def write_recipe(a, pn, p, res, results, statements, default_cpe):
+    for r in res:
+        r.pop("_used", None)
     results += res
     lines = cve_status_lines(res)
     if lines:
@@ -1536,6 +2108,39 @@ def write_recipe(a, pn, p, res, results, statements, default_cpe):
     purl = recipe_purl(a.purls, pn, p.get("version", ""))
     a.products[pn] = (p.get("version", ""), cpes[0], purl)
     statements += openvex(res, cpes, a.author, purl)["statements"]
+
+
+def kernel_config_pass(bdir, ktree, krepo, compiled, cves, first):
+    """AFFECTED kernel CVEs whose fix only changes lines inside #if blocks
+    this kernel configuration leaves out."""
+    macros = kbuild_macros(bdir, compiled, [ktree])
+    if not macros:
+        print("   configuration check skipped: no include/generated/autoconf.h in "
+              f"{bdir}", flush=True)
+        return
+    config, n = ConfigCheck(macros), 0
+    for c in cves:
+        r = first[c]
+        if r["verdict"] != "AFFECTED" or not r.get("_used"):
+            continue
+        shas = [x for x in (commit_exists(krepo, s) for s in r.get("fix_refs", [])) if x]
+        if not shas:
+            continue
+        try:
+            off = config.off(krepo, [shas], r["_used"],
+                             lambda f: os.path.join(ktree, f)
+                             if os.path.isfile(os.path.join(ktree, f)) else None)
+        except Exception as e:  # keep the verdict, report it
+            print(f"   {c}: configuration check failed: {e}", flush=True)
+            continue
+        if off:
+            n += 1
+            r.update(verdict="NOT_AFFECTED", config_off=True,
+                     why="the fix changes only code this configuration does not build: "
+                         f"{off}; fix {shas[0][:12]}")
+            print(f"   {c}  NOT_AFFECTED: {r['why']}", flush=True)
+    print(f"   configuration check: {n} AFFECTED CVEs change only code inside #if blocks "
+          "this configuration leaves out", flush=True)
 
 
 def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
@@ -1629,6 +2234,11 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
                     print(f"   {c}  FIXED: {first[c]['why']}", flush=True)
                 if done % 25 == 0 or done == len(todo):
                     print(f"   backport check: {done}/{len(todo)} done", flush=True)
+    if not a.no_config and krepo and ktree:
+        kernel_config_pass(bdir, ktree, krepo, compiled, cves, first)
+    elif not a.no_config:
+        print("   configuration check skipped: needs the kernel repository and source "
+              "(--kernel-backports)", flush=True)
     # where is the fix? a newer stable release of this branch, or mainline only
     kver = kernel_version(ktree, p.get("version"))
     newer, later = [], 0
@@ -1716,6 +2326,9 @@ def scan_main(argv):
                     help="kernel: also run the fix-commit method and compare "
                     "(clones torvalds/linux unless --repo linux=PATH)")
     ap.add_argument("--no-fetch", action="store_true", help="do not update the repositories")
+    ap.add_argument("--no-config", action="store_true",
+                    help="do not check whether the lines a fix changes are inside #if blocks "
+                    "this build's configuration leaves out")
     ap.add_argument("--out", default="cvereach-out", help="output directory")
     ap.add_argument("--author", default="cvereach", help="author for OpenVEX and CSAF")
     ap.add_argument("--publisher-url", default="urn:cvereach:publisher",
@@ -1807,6 +2420,15 @@ def scan_main(argv):
                 print(f"   note: {len(compiled.uncovered)} shipped binaries have no debug info "
                       f"({short_list(compiled.uncovered, 2)})", flush=True)
         src = Source(srcdir) if srcdir else None
+        config = None
+        if not a.no_config and src:
+            bdir = getattr(compiled, "builddir", None)
+            macros = (kbuild_macros(bdir, compiled, [srcdir]) if bdir
+                      else header_macros(wd, os.path.join(wd, "build"), srcdir))
+            if macros:
+                config = ConfigCheck(macros)
+                print(f"   configuration: {short_list([os.path.relpath(h, wd) for h in macros.headers], 2)}",
+                      flush=True)
         if pn.startswith("u-boot") and "tools" not in pn and getattr(compiled, "builddir", None):
             # objects under tools/ and scripts/ are host programs, not the boot loader
             ship = KernelShip(compiled.builddir, {}, installed, "", image="boot loader image")
@@ -1814,7 +2436,7 @@ def scan_main(argv):
         for c in cves:
             try:
                 r = analyse(c, repo, compiled, {}, dbs, srcdir, ship=ship,
-                            repo_url=None if local else url, src=src)
+                            repo_url=None if local else url, src=src, config=config)
             except Exception as e:  # keep going, report it
                 r = {"cve": c, "fixes": [], "related": [], "verdict": "REVIEW",
                      "why": f"error: {type(e).__name__}: {e}"}

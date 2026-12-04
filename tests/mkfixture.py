@@ -176,7 +176,25 @@ os.makedirs(kfull)
 git(kfull, "init", "-q", "-b", "main")
 write(f"{kfull}/Makefile", "VERSION = 7\nPATCHLEVEL = 2\nSUBLEVEL = 15\n")
 write(f"{kfull}/kernel/fork.c", lines("fork"))
-write(f"{kfull}/drivers/foo/foo.c", lines("foo"))
+FOO_BLOCKS = """#ifdef CONFIG_FOO_DEBUG
+static int foo_debug_dump(void)
+{
+\treturn foo_debug_len;
+}
+#endif
+/* a */
+/* b */
+/* c */
+/* d */
+/* e */
+#if IS_ENABLED(CONFIG_FOO)
+static int foo_parse(void)
+{
+\treturn foo_len;
+}
+#endif
+"""
+write(f"{kfull}/drivers/foo/foo.c", lines("foo") + FOO_BLOCKS)
 write(f"{kfull}/include/linux/foo.h", lines("fooh"))
 commit(kfull, "Linux 7.2")
 edit(kfull, "drivers/foo/foo.c", "foo line 3 */", "foo line 3 fix */")
@@ -188,6 +206,11 @@ edit(kfull, "drivers/foo/foo.c", "foo line 10 */", "foo line 10 no overflow */")
 S["k2"] = commit(kfull, "foo: fix overflow")
 edit(ksrc, "drivers/foo/foo.c", "foo line 10 */", "foo line 10 no overflow */")
 S["k2bp"] = commit(ksrc, "foo: fix overflow (vendor backport)")
+# fixes inside #if blocks: CONFIG_FOO_DEBUG is not set, CONFIG_FOO is
+edit(kfull, "drivers/foo/foo.c", "return foo_debug_len;", "return min(foo_debug_len, 64);")
+S["k3"] = commit(kfull, "foo: bound the debug dump")
+edit(kfull, "drivers/foo/foo.c", "return foo_len;", "return min(foo_len, 64);")
+S["k4"] = commit(kfull, "foo: bound the parser")
 kb = os.path.join(ROOT, "kbuild")
 write(f"{kb}/drivers/foo/.foo.o.cmd",
       "source_drivers/foo/foo.o := drivers/foo/foo.c\n\ndeps_drivers/foo/foo.o := \\\n"
@@ -200,6 +223,7 @@ write(f"{kb}/drivers/baz/.baz.o.cmd", "source_drivers/baz/baz.o := drivers/baz/b
 write(f"{kb}/drivers/baz/baz.mod", "drivers/baz/baz.o\n")
 write(f"{kb}/scripts/dtc/.dtc.o.cmd", "source_scripts/dtc/dtc.o := scripts/dtc/dtc.c\n\n")
 os.symlink(ksrc, f"{kb}/source")
+write(f"{kb}/include/generated/autoconf.h", "#define CONFIG_FOO 1\n#define CONFIG_BAR_MODULE 1\n")
 for o in ("drivers/foo/foo.o", "drivers/bar/bar.o", "drivers/baz/baz.o", "scripts/dtc/dtc.o"):
     write(f"{kb}/{o}", "")
 kwd = os.path.join(tmp, "work", "machine", "linux-test", "7.2")
@@ -229,7 +253,8 @@ write(f"{img}/test-image-machine.rootfs-1.sbom-cve-check.yocto.json", json.dumps
         pkg("barlib", ["CVE-2026-6001"]),
         pkg("u-boot-x", ["CVE-2026-6002"]),
         pkg("linux-test", ["CVE-2026-7001", "CVE-2026-7002", "CVE-2026-7003", "CVE-2026-7004",
-                           "CVE-2026-7005", "CVE-2026-7006", "CVE-2026-7007"]),
+                           "CVE-2026-7005", "CVE-2026-7006", "CVE-2026-7007", "CVE-2026-7008",
+                           "CVE-2026-7009"]),
     ]}))
 
 # the image SPDX SBOM: OE-core gives every recipe a pkg:yocto PURL; here only libfoo
@@ -294,5 +319,7 @@ record("CVE-2026-7005", ["https://git.kernel.org/stable/c/" + "5" * 40], ["drive
 record("CVE-2026-7006", ["https://git.kernel.org/stable/c/" + "6" * 40], ["drivers/baz/baz.c"],
        rng("7.2.10", "7.3"))
 record("CVE-2026-7007", ["https://git.kernel.org/stable/c/" + "7" * 40], ["scripts/dtc/dtc.c"])
+record("CVE-2026-7008", [f"https://git.kernel.org/stable/c/{S['k3']}"], ["drivers/foo/foo.c"])
+record("CVE-2026-7009", [f"https://git.kernel.org/stable/c/{S['k4']}"], ["drivers/foo/foo.c"])
 json.dump({k: v[:12] for k, v in S.items()}, open(os.path.join(ROOT, "shas.json"), "w"), indent=1)
 print("fixture in", ROOT)

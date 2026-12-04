@@ -47,6 +47,8 @@ def category(r):
     if r["verdict"] == "NOT_AFFECTED":
         if "no package of this recipe" in w:
             return "not installed"
+        if "(host tool)" in w:
+            return None   # built, but for the build host: nothing in the rootfs to check
         if "not in the image" in w:
             return "kernel: module not in image" if k else "not shipped"
         if "not compiled" in w:
