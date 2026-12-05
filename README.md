@@ -13,28 +13,39 @@ lists those files, which in practice means only Linux kernel CVEs.
 ## Results on a real build
 
 Yocto `core-image-minimal` for i.MX6 (`imx6qdlsabresd`), linux-fslc 7.2.15.
-sbom-cve-check reported 1,891 Unpatched CVEs. cvereach found:
+sbom-cve-check reported 2,571 Unpatched CVEs. cvereach 0.9 found:
 
 | Verdict | CVEs |
 |---------|-----:|
-| Not affected: code not compiled, or not in the image | 1,344 |
+| Not affected: not compiled, not in the image, or switched off by the configuration | 1,844 |
 | Already fixed | 19 |
-| **Need no action** | **1,363 (72%)** |
-| Affected: backport or update | 444 |
-| Review by hand | 84 |
+| **Need no action** | **1,863 (72%)** |
+| Affected: backport or update | 611 |
+| Review by hand | 97 |
 
-- 1,324 kernel CVEs name only files this kernel configuration does not
-  compile.
-- 18 user-space CVEs are in code the image does not ship: libssl (only
-  libcrypto is installed), python3 and sqlite3 (not installed), a glibc
-  gconv module, and `xmlwf`.
+- 1,792 kernel CVEs are in files this kernel does not build into the image.
+- 32 more kernel CVEs are in files that are compiled, but every line the
+  fix changes is inside an `#if` for an option this kernel leaves out:
+
+  ```
+  CVE-2026-138898  NOT_AFFECTED: the fix changes only code this configuration
+  does not build: mm/madvise.c inside #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+  ```
+
+  The options are x86 or 64-bit only (`ACPI`, `COMPAT`), need LPAE, which
+  the Cortex-A9 lacks (`TRANSPARENT_HUGEPAGE`, `HUGETLB_PAGE`), or are off
+  in this configuration (`MEMCG`, `IPV6_SEG6_BPF`, `XDP_SOCKETS`, ...).
+  Each verdict names its option; all 32 match the kernel `.config`.
+- 20 user-space CVEs are in code the image does not ship or build: libssl
+  (only libcrypto is installed), python3 and sqlite3 (not installed), a
+  glibc gconv module, `xmlwf`, an expat source file the build leaves out,
+  and libmount code that util-linux-libuuid does not compile.
 - 18 kernel CVEs were fixed in mainline before v7.2, though their records'
-  version data says otherwise (some were first released in Linux 6.1 and
-  6.2); one more fix was already applied.
+  version data says otherwise; one more fix was already applied.
 
-`spotcheck.py` confirmed 19 of 19 sampled verdicts with independent
-evidence: `.o` files in the kernel build, files in the image's rootfs,
-object files of the recipe builds, and git.
+On the previous run, `spotcheck.py` confirmed 19 of 19 sampled verdicts with
+independent evidence: `.o` files in the kernel build, files in the image's
+rootfs, object files of the recipe builds, and git.
 
 ## How it works
 
