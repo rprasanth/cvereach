@@ -34,11 +34,12 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = "0.9"
+VERSION = "0.9.1"
 
 CODE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".S", ".s",
             ".rs", ".go")
 HEADER_EXT = (".h", ".hh", ".hpp")
+DT_EXT = (".dts", ".dtsi", ".dtso")
 # interpreted code: not in debug info, shipped as files
 SCRIPT_EXT = (".py", ".pl", ".pm", ".sh", ".lua", ".rb", ".tcl", ".js", ".php")
 SKIP_DIR = re.compile(r"(^|/)(tests?|testing|testdata|doc|docs|Doc|Documentation|"
@@ -156,14 +157,15 @@ def compiled_from_yocto(workdir, strict=True):
 
 def compiled_from_kbuild(builddir, strict=True, objects=False):
     """Kbuild (Linux, U-Boot, BusyBox) keeps a .<obj>.o.cmd file per object
-    with the source and every header it included. With objects=True, also
-    remember which objects each file went into."""
+    with the source and every header it included, and a .<name>.dtb.cmd
+    file per device tree blob with its .dts and .dtsi files. With
+    objects=True, also remember which objects each file went into."""
     files, bins, defines = set(), {}, set()
     src_re = re.compile(r"^source_\S+\s*:=\s*(\S+)")
     dflag = re.compile(r"-D\s*((?:CONFIG|ENABLE)_\w+)")
     for root, _dirs, names in os.walk(builddir):
         for n in names:
-            if not (n.startswith(".") and n.endswith(".o.cmd")):
+            if not (n.startswith(".") and n.endswith((".o.cmd", ".dtb.cmd", ".dtbo.cmd"))):
                 continue
             obj = os.path.normpath(os.path.join(os.path.relpath(root, builddir), n[1:-4]))
             with open(os.path.join(root, n), errors="replace") as f:
@@ -1288,6 +1290,22 @@ def file_status(f, compiled, src, ship):
 def decide(res, files, compiled, src, ship, origin):
     """Verdict from the files a fix changes (or the record names)."""
     rel = [f for f in files if is_relevant(f)]
+    dts = [f for f in files if f.endswith(DT_EXT)]
+    if not rel and dts and compiled.complete_headers and any(
+            x.endswith(DT_EXT) for x in compiled.files):
+        # kbuild lists the .dts/.dtsi files of every device tree blob it built
+        built = [f for f in dts if compiled.has(f)]
+        if not built:
+            res["verdict"] = "NOT_AFFECTED"
+            res["why"] = (f"{origin} only device tree files ({short_list(dts)}): none is "
+                          "built into a device tree blob of this build")
+            return res
+        blobs = sorted({b for f in built for m in compiled.matches(f)
+                        for b in compiled.bins.get(m, ())})
+        res["verdict"] = "AFFECTED"
+        res["why"] = (f"{short_list(built)}: built into "
+                      f"{short_list(blobs, 2) if blobs else 'a device tree blob'}")
+        return res
     if not rel:
         # only build files (Kconfig, Makefile): with a complete kbuild list,
         # a directory where nothing is compiled is not part of this build
@@ -1585,13 +1603,15 @@ def analyse(cve, repo, compiled, overrides, dbs, srcdir, kernel=False,
             return res
 
     decide(res, files, compiled, src, ship, "the fix changes")
-    if res["verdict"] == "AFFECTED" and config and src:
+    header_only = res["verdict"] == "REVIEW" and res["why"].startswith("only headers are used")
+    if (res["verdict"] == "AFFECTED" or header_only) and config and src:
         off = config.off(repo, [[f["sha"] for f in g] for g in groups.values()],
                          res.get("_used", []),
                          lambda f: os.path.join(src.root, src.map(f)) if src.map(f) else None)
         if off:
             res.update(verdict="NOT_AFFECTED", config_off=True,
-                       why="the fix changes only code this configuration does not build: " + off)
+                       why="the fix changes only code this configuration does not build: " + off
+                       + (" (its other files are not compiled)" if header_only else ""))
     shas = ", ".join(g[0]["sha"] + (f" (or {len(g) - 1} backport{'s' if len(g) > 2 else ''})"
                                     if len(g) > 1 else "")
                      for g in groups.values())
@@ -2121,7 +2141,8 @@ def kernel_config_pass(bdir, ktree, krepo, compiled, cves, first):
     config, n = ConfigCheck(macros), 0
     for c in cves:
         r = first[c]
-        if r["verdict"] != "AFFECTED" or not r.get("_used"):
+        header_only = r["verdict"] == "REVIEW" and r["why"].startswith("only headers are used")
+        if (r["verdict"] != "AFFECTED" and not header_only) or not r.get("_used"):
             continue
         shas = [x for x in (commit_exists(krepo, s) for s in r.get("fix_refs", [])) if x]
         if not shas:
@@ -2137,10 +2158,104 @@ def kernel_config_pass(bdir, ktree, krepo, compiled, cves, first):
             n += 1
             r.update(verdict="NOT_AFFECTED", config_off=True,
                      why="the fix changes only code this configuration does not build: "
-                         f"{off}; fix {shas[0][:12]}")
+                         f"{off}" + (" (its other files are not compiled)" if header_only else "")
+                         + f"; fix {shas[0][:12]}")
             print(f"   {c}  NOT_AFFECTED: {r['why']}", flush=True)
-    print(f"   configuration check: {n} AFFECTED CVEs change only code inside #if blocks "
+    print(f"   configuration check: {n} CVEs change only code inside #if blocks "
           "this configuration leaves out", flush=True)
+
+
+def oe_core_layers(tmpdir):
+    """OE-core 'meta' layers of the build, from conf/bblayers.conf of the
+    build directory (the parent of TMPDIR, $BUILDDIR or the current one)."""
+    out = []
+    tops = [os.path.dirname(os.path.abspath(tmpdir.rstrip("/"))), os.environ.get("BUILDDIR"),
+            os.getcwd()]
+    for top in dict.fromkeys(t for t in tops if t):
+        try:
+            with open(os.path.join(top, "conf", "bblayers.conf"), errors="replace") as f:
+                text = f.read().replace("${TOPDIR}", top)
+        except OSError:
+            continue
+        for tok in re.findall(r"[^\s\"'\\]+", text):
+            d = os.path.normpath(tok if os.path.isabs(tok) else os.path.join(top, tok))
+            if os.path.isfile(os.path.join(d, "recipes-kernel", "linux", "cve-exclusion.inc")):
+                out.append(d)
+    return list(dict.fromkeys(out))
+
+
+OE_STATUS_FILES = ("recipes-kernel/linux/cve-exclusion.inc",
+                   "conf/distro/include/cve-extra-exclusions.inc")
+
+
+def oe_core_statuses(layers):
+    """{CVE: (status, reason, file)} from the CVE statuses OE-core keeps by
+    hand: recipes-kernel/linux/cve-exclusion.inc (linux-yocto includes it,
+    vendor kernels usually do not) and the distro opt-in list
+    cve-extra-exclusions.inc. Both CVE_STATUS[CVE-x] and status groups."""
+    out = {}
+    for layer in layers:
+        for rel in OE_STATUS_FILES:
+            try:
+                with open(os.path.join(layer, rel), errors="replace") as f:
+                    text = re.sub(r"\\\n\s*", " ", f.read())
+            except OSError:
+                continue
+            found = [(m.group(1), m.group(2)) for m in re.finditer(
+                r'^\s*CVE_STATUS\[(CVE-\d+-\d+)\]\s*=\s*"([^"]*)"', text, re.M)]
+            groups = {}
+            for m in re.finditer(r'^\s*(\w+)\s*\+?=\s*"([^"]*)"', text, re.M):
+                ids = re.findall(r"CVE-\d+-\d+", m.group(2))
+                if ids:
+                    groups.setdefault(m.group(1), []).extend(ids)
+            for m in re.finditer(r'^\s*(\w+)\[status\]\s*=\s*"([^"]*)"', text, re.M):
+                found += [(c, m.group(2)) for c in groups.get(m.group(1), [])]
+            for c, value in found:
+                status, _, reason = value.partition(":")
+                out.setdefault(c, (status.strip(), " ".join(reason.split()),
+                                   os.path.basename(rel)))
+    return out
+
+
+def kernel_curated_pass(a, cves, first, kver):
+    """REVIEW kernel CVEs that OE-core has already triaged by hand: a fixed
+    version this kernel has is FIXED, a CVE that is not about this code at
+    all (cpe-incorrect, not-applicable-platform) is NOT_AFFECTED, anything
+    else stays REVIEW with OE-core's assessment added for the reviewer."""
+    layers = oe_core_layers(a.tmpdir)
+    st = oe_core_statuses(layers)
+    if not st:
+        print("   OE-core CVE statuses: not found (no conf/bblayers.conf next to TMPDIR)",
+              flush=True)
+        return
+    n = {"FIXED": 0, "NOT_AFFECTED": 0, "REVIEW": 0}
+    for c in cves:
+        r = first[c]
+        if r["verdict"] != "REVIEW" or c not in st:
+            continue
+        status, reason, src = st[c]
+        note = f"OE-core {src}: {status}: {reason}"
+        if status == "fixed-version":
+            m = re.search(r"(?:[Ff]ix|[Pp]atch)\w*\D{0,20}?(\d+)\.(\d+)(?:\.(\d+))?", reason)
+            fixed = tuple(int(x or 0) for x in m.groups()) if m else None
+            if fixed and kver and fixed <= tuple(kver):
+                first[c] = {"cve": c, "fixes": [], "related": [], "verdict": "FIXED",
+                            "method": "record", "fixed_version": True,
+                            "why": f"{note}; this kernel is {'.'.join(map(str, kver))}"}
+                n["FIXED"] += 1
+                continue
+        elif status in ("cpe-incorrect", "not-applicable-platform"):
+            first[c] = {"cve": c, "fixes": [], "related": [], "verdict": "NOT_AFFECTED",
+                        "method": "record", "why": note,
+                        "justification": ("component_not_present" if status == "cpe-incorrect"
+                                          else "vulnerable_code_not_present")}
+            n["NOT_AFFECTED"] += 1
+            continue
+        r["why"] = f"{r['why']}; {note}"
+        n["REVIEW"] += 1
+    print(f"   OE-core CVE statuses ({short_list(layers, 1)}): {n['FIXED']} FIXED, "
+          f"{n['NOT_AFFECTED']} NOT_AFFECTED, {n['REVIEW']} REVIEW with OE-core's note",
+          flush=True)
 
 
 def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
@@ -2239,8 +2354,10 @@ def scan_kernel(a, p, pn, cves, dbs, repos, results, statements):
     elif not a.no_config:
         print("   configuration check skipped: needs the kernel repository and source "
               "(--kernel-backports)", flush=True)
-    # where is the fix? a newer stable release of this branch, or mainline only
+    # what OE-core has triaged by hand (vendor kernels do not include it)
     kver = kernel_version(ktree, p.get("version"))
+    kernel_curated_pass(a, cves, first, kver)
+    # where is the fix? a newer stable release of this branch, or mainline only
     newer, later = [], 0
     if kver:
         branch = f"{kver[0]}.{kver[1]}"

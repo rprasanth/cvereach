@@ -45,6 +45,8 @@ def category(r):
             return "kernel: fix applied"
         return None
     if r["verdict"] == "NOT_AFFECTED":
+        if r.get("config_off") or w.startswith("OE-core") or "device tree" in w:
+            return None   # no independent evidence to check this with yet
         if "no package of this recipe" in w:
             return "not installed"
         if "(host tool)" in w:

@@ -195,7 +195,13 @@ static int foo_parse(void)
 #endif
 """
 write(f"{kfull}/drivers/foo/foo.c", lines("foo") + FOO_BLOCKS)
-write(f"{kfull}/include/linux/foo.h", lines("fooh"))
+write(f"{kfull}/include/linux/foo.h", lines("fooh") + """#ifdef CONFIG_FOO_DEBUG
+static inline int foo_debug_hdr(void)
+{
+\treturn foo_hdr_len;
+}
+#endif
+""")
 commit(kfull, "Linux 7.2")
 edit(kfull, "drivers/foo/foo.c", "foo line 3 */", "foo line 3 fix */")
 S["k1"] = commit(kfull, "foo: fix use-after-free")
@@ -211,6 +217,8 @@ edit(kfull, "drivers/foo/foo.c", "return foo_debug_len;", "return min(foo_debug_
 S["k3"] = commit(kfull, "foo: bound the debug dump")
 edit(kfull, "drivers/foo/foo.c", "return foo_len;", "return min(foo_len, 64);")
 S["k4"] = commit(kfull, "foo: bound the parser")
+edit(kfull, "include/linux/foo.h", "return foo_hdr_len;", "return min(foo_hdr_len, 8);")
+S["k5"] = commit(kfull, "foo: bound the debug helper")
 kb = os.path.join(ROOT, "kbuild")
 write(f"{kb}/drivers/foo/.foo.o.cmd",
       "source_drivers/foo/foo.o := drivers/foo/foo.c\n\ndeps_drivers/foo/foo.o := \\\n"
@@ -222,6 +230,22 @@ write(f"{kb}/drivers/bar/bar.mod", "drivers/bar/bar.o\n")
 write(f"{kb}/drivers/baz/.baz.o.cmd", "source_drivers/baz/baz.o := drivers/baz/baz.c\n\n")
 write(f"{kb}/drivers/baz/baz.mod", "drivers/baz/baz.o\n")
 write(f"{kb}/scripts/dtc/.dtc.o.cmd", "source_scripts/dtc/dtc.o := scripts/dtc/dtc.c\n\n")
+# the board's device tree blob
+write(f"{kb}/arch/arm/boot/dts/.board.dtb.cmd",
+      "source_arch/arm/boot/dts/board.dtb := arch/arm/boot/dts/board.dts\n\n"
+      "deps_arch/arm/boot/dts/board.dtb := \\\n  arch/arm/boot/dts/board.dts \\\n"
+      "  arch/arm/boot/dts/board-common.dtsi \\\n\n")
+# OE-core's hand-made CVE statuses, found through conf/bblayers.conf
+write(f"{ROOT}/conf/bblayers.conf", 'BBLAYERS ?= " \\\n  ${TOPDIR}/oe/meta \\\n  "\n')
+write(f"{ROOT}/oe/meta/recipes-kernel/linux/cve-exclusion.inc",
+      'CVE_STATUS[CVE-2026-7001] = "ignored: not looked at by cvereach"\n'
+      'CVE_STATUS[CVE-2026-7012] = "fixed-version: Fixed from 6.9rc1"\n'
+      'CVE_STATUS[CVE-2026-7013] = "not-applicable-platform: Issue only affects RHEL"\n'
+      'CVE_STATUS[CVE-2026-7014] = "ignored: design issue, \\\n'
+      '    can be firewalled"\n')
+write(f"{ROOT}/oe/meta/conf/distro/include/cve-extra-exclusions.inc",
+      'CVE_STATUS_GROUPS += "CVE_STATUS_HIST"\nCVE_STATUS_HIST = "CVE-2026-7015"\n'
+      'CVE_STATUS_HIST[status] = "cpe-incorrect: not Linux"\n')
 os.symlink(ksrc, f"{kb}/source")
 write(f"{kb}/include/generated/autoconf.h", "#define CONFIG_FOO 1\n#define CONFIG_BAR_MODULE 1\n")
 for o in ("drivers/foo/foo.o", "drivers/bar/bar.o", "drivers/baz/baz.o", "scripts/dtc/dtc.o"):
@@ -254,7 +278,9 @@ write(f"{img}/test-image-machine.rootfs-1.sbom-cve-check.yocto.json", json.dumps
         pkg("u-boot-x", ["CVE-2026-6002"]),
         pkg("linux-test", ["CVE-2026-7001", "CVE-2026-7002", "CVE-2026-7003", "CVE-2026-7004",
                            "CVE-2026-7005", "CVE-2026-7006", "CVE-2026-7007", "CVE-2026-7008",
-                           "CVE-2026-7009"]),
+                           "CVE-2026-7009", "CVE-2026-7010", "CVE-2026-7011", "CVE-2026-7012",
+                           "CVE-2026-7013", "CVE-2026-7014", "CVE-2026-7015",
+                           "CVE-2026-7016"]),
     ]}))
 
 # the image SPDX SBOM: OE-core gives every recipe a pkg:yocto PURL; here only libfoo
@@ -321,5 +347,11 @@ record("CVE-2026-7006", ["https://git.kernel.org/stable/c/" + "6" * 40], ["drive
 record("CVE-2026-7007", ["https://git.kernel.org/stable/c/" + "7" * 40], ["scripts/dtc/dtc.c"])
 record("CVE-2026-7008", [f"https://git.kernel.org/stable/c/{S['k3']}"], ["drivers/foo/foo.c"])
 record("CVE-2026-7009", [f"https://git.kernel.org/stable/c/{S['k4']}"], ["drivers/foo/foo.c"])
+record("CVE-2026-7010", [], ["arch/arm64/boot/dts/vendor/other-board.dts"])
+record("CVE-2026-7011", [], ["arch/arm/boot/dts/board-common.dtsi"])
+for c in ("CVE-2026-7012", "CVE-2026-7013", "CVE-2026-7014", "CVE-2026-7015"):
+    record(c, [])
+record("CVE-2026-7016", [f"https://git.kernel.org/stable/c/{S['k5']}"],
+       ["drivers/bar2/bar2.c", "include/linux/foo.h"])
 json.dump({k: v[:12] for k, v in S.items()}, open(os.path.join(ROOT, "shas.json"), "w"), indent=1)
 print("fixture in", ROOT)

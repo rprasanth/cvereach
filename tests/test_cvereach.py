@@ -465,6 +465,13 @@ class EndToEnd(unittest.TestCase):
             "CVE-2026-7007": "NOT_AFFECTED",  # host tool
             "CVE-2026-7008": "NOT_AFFECTED",  # fix inside #ifdef of an unset option
             "CVE-2026-7009": "AFFECTED",      # fix inside #if of a set option
+            "CVE-2026-7010": "NOT_AFFECTED",  # another board's device tree
+            "CVE-2026-7011": "AFFECTED",      # this board's device tree
+            "CVE-2026-7012": "FIXED",         # OE-core: fixed-version 6.9, kernel 7.2
+            "CVE-2026-7013": "NOT_AFFECTED",  # OE-core: not-applicable-platform
+            "CVE-2026-7014": "REVIEW",        # OE-core: ignored, kept for a human
+            "CVE-2026-7015": "NOT_AFFECTED",  # OE-core group: cpe-incorrect
+            "CVE-2026-7016": "NOT_AFFECTED",  # header change inside an unset #ifdef
         }
         got = {k: self.v[k]["verdict"] for k in expect if k in self.v}
         self.assertEqual(got, expect)
@@ -480,6 +487,15 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("inside #ifdef CONFIG_FOO_DEBUG", self.v["CVE-2026-7008"]["why"])
         self.assertTrue(self.v["CVE-2026-7008"].get("config_off"))
         self.assertNotIn("_used", self.v["CVE-2026-7009"])
+        self.assertIn("none is built into a device tree blob", self.v["CVE-2026-7010"]["why"])
+        self.assertIn("board.dtb", self.v["CVE-2026-7011"]["why"])
+        self.assertIn("this kernel is 7.2.15", self.v["CVE-2026-7012"]["why"])
+        self.assertIn("OE-core cve-exclusion.inc: ignored: design issue, can be firewalled",
+                      self.v["CVE-2026-7014"]["why"])
+        self.assertEqual(self.v["CVE-2026-7015"].get("justification"), "component_not_present")
+        self.assertIn("inside #ifdef CONFIG_FOO_DEBUG (its other files are not compiled)",
+                      self.v["CVE-2026-7016"]["why"])
+        self.assertNotIn("OE-core", self.v["CVE-2026-7001"]["why"])
 
     def test_spotcheck(self):
         t = self.root

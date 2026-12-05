@@ -1,6 +1,6 @@
 # cvereach
 
-Version 0.9
+Version 0.9.1
 
 Does a CVE reach your build?
 
@@ -269,6 +269,20 @@ records (`tests/mkfixture.py`) and check every verdict, plus the parsers and
 the output formats.
 
 ## Changes
+
+0.9.1
+- Kernel: CVEs whose record names only device tree files are `NOT_AFFECTED`
+  when none of those `.dts`/`.dtsi` files is built into this build's
+  device tree blobs (kbuild `.dtb.cmd` files)
+- Kernel: CVEs still in REVIEW use the statuses OE-core keeps by hand
+  (`cve-exclusion.inc`, `cve-extra-exclusions.inc`, found through
+  `conf/bblayers.conf`), which vendor kernels such as linux-fslc do not
+  include: a fixed version this kernel has is `FIXED`, `cpe-incorrect` and
+  `not-applicable-platform` are `NOT_AFFECTED`, any other status is shown
+  next to the REVIEW for the reviewer
+- The `#if` check also covers "only headers are used": a header change
+  inside an `#if` the configuration leaves out is `NOT_AFFECTED`
+- Tests run on GitHub Actions
 
 0.9
 - A CVE whose fix changes only lines inside `#if` blocks that the build's
