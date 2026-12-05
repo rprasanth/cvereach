@@ -13,18 +13,19 @@ lists those files, which in practice means only Linux kernel CVEs.
 ## Results on a real build
 
 Yocto `core-image-minimal` for i.MX6 (`imx6qdlsabresd`), linux-fslc 7.2.15.
-sbom-cve-check reported 2,571 Unpatched CVEs. cvereach 0.9 found:
+sbom-cve-check reported 2,571 Unpatched CVEs. cvereach 0.9.1 found:
 
 | Verdict | CVEs |
 |---------|-----:|
-| Not affected: not compiled, not in the image, or switched off by the configuration | 1,844 |
-| Already fixed | 19 |
-| **Need no action** | **1,863 (72%)** |
+| Not affected: not compiled, not in the image, or switched off by the configuration | 1,865 |
+| Already fixed | 54 |
+| **Need no action** | **1,919 (74%)** |
 | Affected: backport or update | 611 |
-| Review by hand | 97 |
+| Review by hand | 41 |
 
-- 1,792 kernel CVEs are in files this kernel does not build into the image.
-- 32 more kernel CVEs are in files that are compiled, but every line the
+- 1,797 kernel CVEs are in files this kernel does not build into the image,
+  5 of them naming only other boards' device trees.
+- 40 more kernel CVEs are in files that are compiled, but every line the
   fix changes is inside an `#if` for an option this kernel leaves out:
 
   ```
@@ -34,16 +35,21 @@ sbom-cve-check reported 2,571 Unpatched CVEs. cvereach 0.9 found:
 
   The options are x86 or 64-bit only (`ACPI`, `COMPAT`), need LPAE, which
   the Cortex-A9 lacks (`TRANSPARENT_HUGEPAGE`, `HUGETLB_PAGE`), or are off
-  in this configuration (`MEMCG`, `IPV6_SEG6_BPF`, `XDP_SOCKETS`, ...).
-  Each verdict names its option; all 32 match the kernel `.config`.
+  in this configuration (`MEMCG`, `IPV6_SEG6_BPF`, `USERFAULTFD`, ...).
+  Each verdict names its option; all 40 match the kernel `.config`.
+- 8 kernel CVEs are about other systems (RHEL, Android, Ubuntu, a historic
+  `cp` bug), as OE-core's `cve-exclusion.inc` records; linux-fslc does not
+  include that file, so its build reported them.
 - 20 user-space CVEs are in code the image does not ship or build: libssl
   (only libcrypto is installed), python3 and sqlite3 (not installed), a
   glibc gconv module, `xmlwf`, an expat source file the build leaves out,
   and libmount code that util-linux-libuuid does not compile.
-- 18 kernel CVEs were fixed in mainline before v7.2, though their records'
-  version data says otherwise; one more fix was already applied.
+- Already fixed: 18 kernel CVEs were fixed in mainline before v7.2, though
+  their records' version data says otherwise; one fix was already applied;
+  35 more are fixed in a version older than 7.2.15 according to OE-core's
+  `cve-exclusion.inc`.
 
-On the previous run, `spotcheck.py` confirmed 19 of 19 sampled verdicts with
+On an earlier run, `spotcheck.py` confirmed 19 of 19 sampled verdicts with
 independent evidence: `.o` files in the kernel build, files in the image's
 rootfs, object files of the recipe builds, and git.
 
